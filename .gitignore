@@ -32,3 +32,6 @@ config.json
 # 系统文件
 Thumbs.db
 .DS_Store
+
+# 截图不入库
+docs/screenshot*.png

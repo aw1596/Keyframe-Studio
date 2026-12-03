@@ -4,8 +4,6 @@
 
 本地视频分镜与关键帧工具：自动场景切分、关键帧提取、原画质片段导出与无损合并。基于 FastAPI + Vue 3 + FFmpeg，全部处理在本地完成，不上传任何文件。
 
-![主界面](docs/screenshot.png)
-
 ## 功能特性
 
 - **多种导入方式**：路径输入、选择文件 / 文件夹、拖拽、粘贴；路径导入直接引用原文件，不复制、秒完成
@@ -91,8 +89,6 @@ Keyframe Studio/
 # Keyframe Studio (English)
 
 A local video storyboard & keyframe tool: automatic scene detection, keyframe extraction, original-quality clip export and lossless merging. Built with FastAPI + Vue 3 + FFmpeg. Everything runs locally — no files are ever uploaded.
-
-![Screenshot](docs/screenshot.png)
 
 ## Features
 
