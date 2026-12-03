@@ -1,0 +1,34 @@
+# 依赖包
+node_modules/
+frontend/node_modules/
+
+# 打包产物
+frontend/dist/
+build/
+out/
+dist/
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 运行时数据（导入素材的本地缓存）
+backend/data/
+outputs/
+samples/
+config.json
+
+# IDE / 编辑器
+.trae/
+.vscode/
+.idea/
+
+# 日志与环境变量
+*.log
+.env
+.env.*
+
+# 系统文件
+Thumbs.db
+.DS_Store
