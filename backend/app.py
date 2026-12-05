@@ -285,8 +285,14 @@ def source_file(meta: dict) -> Path:
     """
     raw = meta.get("source_path")
     p = Path(raw) if raw else VIDEOS_DIR / meta["id"] / meta["source"]
-    if not p.exists():
-        raise HTTPException(404, f"源视频不存在：{p}")
+    try:
+        missing = not p.exists()
+    except OSError:
+        # 盘符不可达（读卡器拔出、移动硬盘断开）时 exists 会抛 OSError，
+        # 与"文件不存在"同等对待：素材暂时不可用，列表里隐藏，盘插回自动恢复
+        missing = True
+    if missing:
+        raise HTTPException(404, f"源视频不存在或不可达：{p}")
     return p
 
 
@@ -1584,6 +1590,71 @@ def delete_job(job_id: str):
             raise HTTPException(409, "任务尚未结束，请先取消再删除")
         del JOBS[job_id]
     return {"ok": True}
+
+
+def strip_dir(vid: str) -> Path:
+    """时间轴画面条的采样帧缓存目录。"""
+    return video_dir(vid) / "strip"
+
+
+@app.get("/api/videos/{vid}/strip")
+def get_strip(vid: str, count: int = 16):
+    """均匀采样帧：胶片条用的连续画面带，首次请求生成并缓存。"""
+    meta = load_meta(vid)
+    src = source_file(meta)
+    duration = float(meta.get("duration") or 0)
+    if duration <= 0:
+        raise HTTPException(400, "视频时长未知，无法生成画面条")
+    count = max(6, min(24, count))
+    sdir = strip_dir(vid)
+    existing = sorted(sdir.glob("*.jpg")) if sdir.is_dir() else []
+    if len(existing) != count:
+        # 数量不符（首次生成或请求密度不同）时重新采样
+        if sdir.is_dir():
+            shutil.rmtree(sdir, ignore_errors=True)
+        sdir.mkdir(parents=True, exist_ok=True)
+        # 逐点快速定位抽帧：-ss 放在 -i 之前走关键帧 seek，
+        # 4K 长视频也只需毫秒级定位，避免顺序解码整条时间线导致超时
+        for i in range(count):
+            t = (i + 0.5) * duration / count
+            cmd = [
+                analyzer.FFMPEG, "-y", "-v", "error",
+                "-ss", f"{t:.3f}",
+                "-i", str(src),
+                "-frames:v", "1",
+                "-vf", "scale=192:-2",
+                "-q:v", "4",
+                str(sdir / f"{i + 1:03d}.jpg"),
+            ]
+            try:
+                subprocess.run(cmd, check=True, timeout=20,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            except subprocess.CalledProcessError as e:
+                msg = (e.stderr or b"").decode("utf-8", "ignore").strip().splitlines()
+                raise HTTPException(500, f"画面条生成失败：{msg[-1] if msg else e}")
+            except subprocess.TimeoutExpired:
+                raise HTTPException(500, f"画面条生成失败：第 {i + 1} 帧定位超时")
+        existing = sorted(sdir.glob("*.jpg"))
+    if not existing:
+        raise HTTPException(500, "画面条生成失败")
+    # 每帧中心对应的时间点
+    frames = [
+        {"t": round((i + 0.5) * duration / len(existing), 3), "name": f.name}
+        for i, f in enumerate(existing)
+    ]
+    return {"duration": duration, "count": len(existing), "frames": frames}
+
+
+@app.get("/api/videos/{vid}/strip/{name}")
+def get_strip_frame(vid: str, name: str):
+    video_dir(vid)
+    if Path(name).name != name:
+        raise HTTPException(400, "非法文件名")
+    f = strip_dir(vid) / name
+    if not f.exists():
+        raise HTTPException(404, "画面条帧不存在")
+    return FileResponse(f, media_type="image/jpeg",
+                        headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/api/videos/{vid}/keyframes/{name}")

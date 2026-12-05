@@ -99,7 +99,6 @@ onUnmounted(() => document.removeEventListener('mousedown', onDocClick))
 </template>
 
 <style scoped>
-<style scoped>
 .import-row {
   display: flex;
   gap: 8px;

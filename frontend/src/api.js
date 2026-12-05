@@ -59,6 +59,8 @@ export const api = {
     request('/pick_dir', jsonBody('POST', { mode, title, initial })),
   thumbUrl: (id) => `${BASE}/videos/${id}/thumb`,
   keyframeUrl: (id, name) => `${BASE}/videos/${id}/keyframes/${encodeURIComponent(name)}`,
+  stripUrl: (id, name) => `${BASE}/videos/${id}/strip/${encodeURIComponent(name)}`,
+  getStrip: (id, count = 16) => request(`/videos/${id}/strip?count=${count}`),
   clipUrl: (id, name) => `${BASE}/videos/${id}/clips/${encodeURIComponent(name)}`,
   fileUrl: (id) => `${BASE}/videos/${id}/file`,
   upload(file, onProgress) {

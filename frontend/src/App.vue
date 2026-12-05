@@ -329,7 +329,10 @@ app.pickPaths = async (mode = 'files', target = 'import') => {
       app.customDir = paths[0]
       return
     }
-    app.inputPath = paths[0]
+    // 导入后输入框只保留文件夹路径，不显示具体视频名：
+    // 方便继续导入同一目录下的其他视频
+    app.inputPath =
+      mode === 'files' ? String(paths[0]).replace(/[\\/][^\\/]*$/, '') : paths[0]
     await app.importPaths(paths)
   } catch (e) {
     app.setError(e.message)
@@ -622,6 +625,8 @@ app.applySegEdits = async () => {
 
 // 全局快捷键：编辑中的撤销/重做 + 播放控制；输入框内一律不拦截
 let rateRestore = 1
+// 空格按下时间：用于识别 keyup 引发的按钮 click 并拦下，见 onKeyup
+let spaceDownAt = 0
 
 function onKeydown(e) {
   const tag = (e.target && e.target.tagName ? e.target.tagName : '').toLowerCase()
@@ -641,6 +646,9 @@ function onKeydown(e) {
 
   if (key === ' ') {
     e.preventDefault()
+    // 按住空格的键盘重复不处理，避免连续触发暂停/播放来回切
+    if (e.repeat) return
+    spaceDownAt = performance.now()
     app.togglePlay()
   } else if (key === 'j') {
     e.preventDefault()
@@ -671,8 +679,22 @@ function onKeydown(e) {
 }
 
 function onKeyup(e) {
-  if ((e.key || '').toLowerCase() === 'arrowleft' && app.playerEl) {
+  const key = (e.key || '').toLowerCase()
+  if (key === 'arrowleft' && app.playerEl) {
     app.playerEl.playbackRate = rateRestore
+    return
+  }
+  // 焦点在按钮上时，空格的 keyup 会触发一次按钮 click（如片段卡片 click
+  // 会重新播放该段），把刚按下的暂停立刻抵消，表现为"卡一下继续播"。
+  // 空格的播放/暂停统一由 keydown 处理，这里拦掉 keyup 引发的 click。
+  if (
+    key === ' ' &&
+    spaceDownAt &&
+    performance.now() - spaceDownAt < 800 &&
+    e.target &&
+    (e.target.tagName || '').toLowerCase() === 'button'
+  ) {
+    e.preventDefault()
   }
 }
 
