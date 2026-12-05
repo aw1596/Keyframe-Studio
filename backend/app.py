@@ -11,37 +11,135 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
+import numpy as np
 from pydantic import BaseModel
 
 import analyzer
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-VIDEOS_DIR = DATA_DIR / "videos"
-DEFAULT_OUTPUT_ROOT = BASE_DIR.parent / "outputs"
-CONFIG_PATH = BASE_DIR.parent / "config.json"
+PROJECT_ROOT = BASE_DIR.parent
+DEFAULT_OUTPUT_ROOT = PROJECT_ROOT / "outputs"
+# 拖拽/粘贴导入的视频副本统一放项目 media/imports/，方便整理与拷贝
+MEDIA_IMPORTS = PROJECT_ROOT / "media" / "imports"
+# 工程数据（meta/缩略图/预览关键帧/波形缓存）同样收口到 media/ 下
+VIDEOS_DIR = PROJECT_ROOT / "media" / "workspace"
+# 旧版工程数据位置，启动时自动迁移
+LEGACY_VIDEOS_DIR = BASE_DIR / "data" / "videos"
+CONFIG_PATH = PROJECT_ROOT / "config.json"
 VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
 DEFAULT_OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+MEDIA_IMPORTS.mkdir(parents=True, exist_ok=True)
 
 ALLOWED_EXT = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".mts", ".mpg", ".mpeg"}
+# 人工编辑分段时允许的最短时长，比自动分析（0.15s）略宽，避免拖动时产生看不见的碎段
+MIN_SEGMENT_SECONDS = 0.2
 MEDIA_TYPES = {
     ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
     ".mkv": "video/x-matroska", ".avi": "video/x-msvideo", ".m4v": "video/mp4",
     ".ts": "video/mp2t", ".mts": "video/mp2t", ".mpg": "video/mpeg", ".mpeg": "video/mpeg",
 }
 
-app = FastAPI(title="Keyframe Studio", version="0.2.0")
+def heal_stale_analyzing() -> None:
+    """启动自愈：进程被 Ctrl+C 或崩溃中断后，meta.json 可能停在 analyzing。
+
+    任务只存在内存里，重启后必然丢失；残留的 analyzing 会让前端一直认为
+    素材正在处理，按钮全部置灰，却找不到可操作的任务。启动时统一回滚：
+    已有切分结果回到 segmented，否则回到 imported，素材立刻恢复可操作。
+    """
+    healed = 0
+    for meta_file in VIDEOS_DIR.glob("*/meta.json"):
+        try:
+            # 与 load_meta 保持一致，兼容手动编辑后带 BOM 的文件
+            meta = json.loads(meta_file.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if meta.get("status") != "analyzing":
+            continue
+        meta["status"] = "segmented" if meta.get("segments") else "imported"
+        try:
+            meta_file.write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            healed += 1
+        except Exception:
+            continue
+    if healed:
+        print(f"[self-heal] 已恢复 {healed} 个被中断的素材状态", flush=True)
+
+
+def purge_missing_sources() -> None:
+    """启动时清理源文件已丢失的复制导入素材。
+
+    副本位于 media/imports 下的素材（拖拽/粘贴导入），文件没了即素材
+    永久不可用，留着只会让前端反复请求 404；路径引用的素材不清理，
+    原文件可能只是暂时不可达（如移动硬盘未挂载），插回后自动恢复。
+    """
+    removed = 0
+    for p in VIDEOS_DIR.glob("*/meta.json"):
+        try:
+            meta = json.loads(p.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        sp = meta.get("source_path")
+        if not sp:
+            continue
+        try:
+            copy_file = Path(sp).resolve()
+            is_copy = copy_file.is_relative_to(MEDIA_IMPORTS.resolve())
+        except OSError:
+            is_copy = False
+        if not is_copy or copy_file.exists():
+            continue
+        shutil.rmtree(p.parent, ignore_errors=True)
+        removed += 1
+    if removed:
+        print(f"[self-heal] 已清理 {removed} 个源文件丢失的失效素材", flush=True)
+
+
+def migrate_workspace() -> None:
+    """旧版工程数据在 backend/data/videos，启动时整体迁移到 media/workspace。"""
+    if not LEGACY_VIDEOS_DIR.exists():
+        return
+    moved = 0
+    for d in LEGACY_VIDEOS_DIR.iterdir():
+        dest = VIDEOS_DIR / d.name
+        if dest.exists():
+            shutil.rmtree(dest, ignore_errors=True)
+        shutil.move(str(d), str(dest))
+        moved += 1
+    if moved:
+        print(f"[migrate] 已迁移 {moved} 个素材的工程数据到 media/workspace", flush=True)
+    # 旧目录清空后连同 backend/data 一起移除，保持 backend 目录干净
+    try:
+        LEGACY_VIDEOS_DIR.rmdir()
+        LEGACY_VIDEOS_DIR.parent.rmdir()
+    except OSError:
+        pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    migrate_workspace()
+    heal_stale_analyzing()
+    purge_missing_sources()
+    yield
+
+
+app = FastAPI(title="Keyframe Studio", version="0.2.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    # 只放行本机前端（Vite 开发服务器，端口可能变化），
+    # 避免任意网站跨域调用本地接口读写素材
+    allow_origin_regex=r"^http://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type"],
 )
 
 JOBS = {}
@@ -66,7 +164,8 @@ CONFIG_LOCK = threading.Lock()
 
 
 def _default_config() -> dict:
-    return {"export_mode": "subfolder", "custom_dir": str(DEFAULT_OUTPUT_ROOT)}
+    # 输出统一收口项目 outputs/；custom_dir 仅在用户选自定义目录时使用
+    return {"export_mode": "outputs", "custom_dir": ""}
 
 
 def load_config() -> dict:
@@ -75,8 +174,11 @@ def load_config() -> dict:
         try:
             data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                if data.get("export_mode") in ("subfolder", "custom"):
-                    cfg["export_mode"] = data["export_mode"]
+                if data.get("export_mode") in ("outputs", "custom", "subfolder"):
+                    # subfolder 是旧版选项，已统一收口到 outputs
+                    cfg["export_mode"] = (
+                        "outputs" if data["export_mode"] == "subfolder" else data["export_mode"]
+                    )
                 # custom_dir 为自定义导出目录；旧配置字段 output_root 作为兜底迁移
                 if data.get("custom_dir"):
                     cfg["custom_dir"] = str(data["custom_dir"])
@@ -93,33 +195,48 @@ def save_config(cfg: dict) -> None:
     )
 
 
-def check_output_dir(path_str: str, required_bytes: int = 0) -> dict:
+def check_output_dir(path_str: str, required_bytes: int = 0, create: bool = True) -> dict:
     """校验输出目录是否可用：能创建、能写入、剩余空间是否够。
 
     不直接抛异常，而是返回结构化结果，方便接口把具体原因转成中文提示。
     真正的可写性通过写入并删除一个临时文件来确认，因为目录存在
     不代表有写权限（只读盘、网络盘、权限受限的目录都会在这里暴露）。
+    create=False 用于导出前的体积预估：只探测目标盘剩余空间，不真的
+    创建目录，避免"还没导出就占掉用户想用的包名"。
     """
     if not path_str or not str(path_str).strip():
         return {"ok": False, "message": "输出目录不能为空"}
 
     p = Path(str(path_str).strip()).expanduser()
+    probe_dir = p
     try:
         if not p.is_absolute():
             p = (BASE_DIR.parent / p).resolve()
-        p.mkdir(parents=True, exist_ok=True)
+        if create:
+            p.mkdir(parents=True, exist_ok=True)
+        else:
+            # 目录还不存在时向上找最近的存在父目录，剩余空间同一块盘
+            probe_dir = p
+            while not probe_dir.exists() and probe_dir != probe_dir.parent:
+                probe_dir = probe_dir.parent
+            if not probe_dir.exists():
+                return {
+                    "ok": False, "path": str(p), "free": 0,
+                    "message": f"输出位置无效：{p}",
+                }
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "path": str(p), "message": f"无法创建目录：{e}"}
 
-    probe = p / f".write_test_{uuid.uuid4().hex[:8]}"
-    try:
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "path": str(p), "message": f"目录不可写：{e}"}
+    if create:
+        probe = p / f".write_test_{uuid.uuid4().hex[:8]}"
+        try:
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "path": str(p), "message": f"目录不可写：{e}"}
 
     try:
-        free = int(shutil.disk_usage(str(p)).free)
+        free = int(shutil.disk_usage(str(probe_dir)).free)
     except Exception:
         free = 0
 
@@ -150,7 +267,8 @@ def load_meta(vid: str) -> dict:
     p = video_dir(vid) / "meta.json"
     if not p.exists():
         raise HTTPException(404, "视频不存在")
-    return json.loads(p.read_text(encoding="utf-8"))
+    # utf-8-sig 兼容用户手动编辑时编辑器写入的 BOM，避免整个素材无法读取
+    return json.loads(p.read_text(encoding="utf-8-sig"))
 
 
 def save_meta(vid: str, meta: dict) -> None:
@@ -232,10 +350,17 @@ def drop_video_jobs(vid: str) -> None:
 
 
 def output_folder_name(original_name: str, vid: str) -> str:
+    """导出包的默认名：{素材名}_{id前6位}，用户没填包名时使用。"""
     stem = Path(original_name).stem
     stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem).strip(" .")
     stem = stem[:60] or "video"
     return f"{stem}_{vid[:6]}"
+
+
+def sanitize_package_name(raw: str, vid: str, original_name: str) -> str:
+    """把用户输入的导出包名净化成合法目录名，空值回落到默认名。"""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(raw or "")).strip(" .")
+    return (name[:80] or output_folder_name(original_name, vid))
 
 
 def public_video(meta: dict) -> dict:
@@ -258,6 +383,64 @@ def public_video(meta: dict) -> dict:
         "has_thumb": thumb_path(meta["id"]).exists(),
         "segment_count": len(meta.get("segments", [])),
     }
+
+
+def normalize_segments(items, duration: float) -> list:
+    """校验并归一化人工编辑后的分段。
+
+    规则：至少一段、首段从 0 开始、末段结束于视频结尾、相邻段首尾相接、
+    每段不短于 MIN_SEGMENT_SECONDS。返回带 id / index / duration 的段列表，
+    可直接写回 meta.json。任何不合法都返回具体到段落的 400 提示。
+    """
+    if not items:
+        raise HTTPException(400, "至少需要保留一个分段")
+    if duration <= 0:
+        raise HTTPException(400, "视频时长无效，无法应用分段")
+
+    cleaned = []
+    for i, item in enumerate(items):
+        try:
+            start = float(item.start)
+            end = float(item.end)
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"第 {i + 1} 段的时间格式无效")
+        if start != start or end != end:  # NaN
+            raise HTTPException(400, f"第 {i + 1} 段的时间格式无效")
+        if end <= start:
+            raise HTTPException(400, f"第 {i + 1} 段的结束时间必须晚于开始时间")
+        if start < -0.001 or end > duration + 0.001:
+            raise HTTPException(400, f"第 {i + 1} 段超出视频时长范围")
+        cleaned.append([start, end])
+
+    if cleaned[0][0] > 0.05:
+        raise HTTPException(400, "首段必须从视频开头开始")
+    cleaned[0][0] = 0.0
+
+    for i in range(1, len(cleaned)):
+        if abs(cleaned[i][0] - cleaned[i - 1][1]) > 0.05:
+            raise HTTPException(400, "相邻分段的边界必须衔接")
+        cleaned[i][0] = cleaned[i - 1][1]
+
+    if abs(cleaned[-1][1] - duration) > 0.05:
+        raise HTTPException(400, "末段必须结束于视频结尾")
+    cleaned[-1][1] = round(duration, 3)
+
+    for i, (start, end) in enumerate(cleaned):
+        if end - start < MIN_SEGMENT_SECONDS - 1e-6:
+            raise HTTPException(
+                400, f"第 {i + 1} 段过短，每段至少 {MIN_SEGMENT_SECONDS} 秒"
+            )
+
+    return [
+        {
+            "id": f"seg_{i + 1:03d}",
+            "index": i + 1,
+            "start": round(start, 3),
+            "end": round(end, 3),
+            "duration": round(end - start, 3),
+        }
+        for i, (start, end) in enumerate(cleaned)
+    ]
 
 
 # ---------------------------------------------------------------- 流式响应
@@ -432,18 +615,154 @@ def merged_output_name(ordered: list) -> str:
     return f"merged_{first:03d}-{last:03d}_{len(idx)}seg.mp4"
 
 
-def resolve_export_dir(cfg: dict, src: Path, meta: dict) -> Path:
-    """按配置算出本次导出的素材文件夹。
+def resolve_export_dir(cfg: dict, meta: dict, params: dict) -> Path:
+    """按配置与请求参数算出本次导出的包目录。
 
-    subfolder：原视频所在目录下建 {文件名}_{id}/
-    custom   ：自定义目录下建 {文件名}_{id}/
+    outputs：项目 outputs/ 下建用户命名的包（统一收口，方便整理拷贝）
+    custom ：自定义目录下建同名的包
+    包名：请求里的 package_name（用户填写）优先，否则用素材默认名。
     """
-    folder = output_folder_name(meta["name"], meta["id"])
+    folder = sanitize_package_name(
+        params.get("package_name"), meta["id"], meta.get("name", "")
+    )
     if cfg.get("export_mode") == "custom":
         base = Path(cfg.get("custom_dir") or DEFAULT_OUTPUT_ROOT).expanduser()
     else:
-        base = src.parent
+        base = DEFAULT_OUTPUT_ROOT
     return base / folder
+
+
+def unique_package_dir(base_dir: Path) -> Path:
+    """同名包已存在时自动追加序号（-2、-3…），绝不覆盖旧导出。"""
+    if not base_dir.exists():
+        return base_dir
+    stem = base_dir.name
+    for n in range(2, 1000):
+        cand = base_dir.with_name(f"{stem}-{n}")
+        if not cand.exists():
+            return cand
+    raise analyzer.AnalyzeError("同名导出包过多，请更换包名")
+
+
+def export_target(meta: dict, params: dict, *, unique: bool = False) -> Path:
+    """本次导出的目标包目录。
+
+    请求里带了 export_mode / custom_dir / package_name 时优先使用
+    （界面尚未保存的改动），否则回落到当前保存的配置。
+    unique=True 时对已存在的同名包自动追加序号（实际导出用）。
+    """
+    cfg = load_config()
+    mode = params.get("export_mode")
+    if mode in ("outputs", "custom"):
+        cfg = {
+            **cfg,
+            "export_mode": mode,
+            "custom_dir": params.get("custom_dir") or cfg.get("custom_dir"),
+        }
+    target = resolve_export_dir(cfg, meta, params)
+    return unique_package_dir(target) if unique else target
+
+
+def export_encoding(params: dict) -> dict:
+    """归一化画质参数，导出与体积估算共用同一套判断。"""
+    try:
+        crf = int(params.get("crf", analyzer.DEFAULT_CRF))
+    except (TypeError, ValueError):
+        crf = analyzer.DEFAULT_CRF
+    # 限制在 0~28：0 为无损，其余为统一的 CRF 画质
+    crf = max(0, min(28, crf))
+    resolution = params.get("resolution") or "original"
+    if resolution not in ("original", "1080p", "720p"):
+        resolution = "original"
+    # 默认原画质导出：直接复制视频流，画质与原片完全一致。
+    # 只有用户主动选择重编码，或要求缩放分辨率时才走编码流程。
+    use_copy = bool(params.get("stream_copy", True)) and resolution == "original"
+    return {"crf": crf, "resolution": resolution, "use_copy": use_copy}
+
+
+def export_selection(meta: dict, params: dict) -> dict:
+    """解析本次导出的内容与片段，合并范围优先于勾选。导出与估算共用。"""
+    segments = meta.get("segments") or []
+    content = params.get("content") or "all"
+    if content not in ("all", "keyframes", "clips"):
+        raise analyzer.AnalyzeError("导出内容参数无效")
+    do_keyframes = content in ("all", "keyframes")
+    do_clips = content in ("all", "clips")
+    merge_text = (params.get("merge") or "").strip()
+    chosen = set(params.get("segments") or [])
+    ordered_ranges = []
+    clip_segments = []
+    if do_clips:
+        if merge_text:
+            ordered_ranges = parse_merge_ranges(merge_text, segments)
+            if not ordered_ranges:
+                raise analyzer.AnalyzeError(
+                    f"合并范围「{merge_text}」没有匹配到任何片段（共 {len(segments)} 段）"
+                )
+        else:
+            clip_segments = [
+                s for s in segments if (not chosen or s["index"] in chosen)
+            ]
+            if not clip_segments:
+                raise analyzer.AnalyzeError("没有勾选要导出的片段")
+    return {
+        "content": content,
+        "do_keyframes": do_keyframes,
+        "do_clips": do_clips,
+        "merge_text": merge_text,
+        "chosen": chosen,
+        "ordered_ranges": ordered_ranges,
+        "clip_segments": clip_segments,
+    }
+
+
+def estimate_export_bytes(meta: dict, params: dict) -> int:
+    """粗略估算本次导出会写入多少字节，用于导出前的磁盘空间校验。
+
+    关键帧直接累加现有预览图大小；片段按源文件码率与导出时长估算，
+    重编码体积无法精确预测，按 1.5 倍上限保守处理；流复制合并需要
+    临时片段与合并结果同时存在，峰值按 2 倍计。最后留 5% 容器余量。
+    """
+    sel = export_selection(meta, params)
+    enc = export_encoding(params)
+    total = 0.0
+
+    if sel["do_keyframes"]:
+        for f in keyframe_dir(meta["id"]).glob("*.jpg"):
+            try:
+                total += f.stat().st_size
+            except OSError:
+                continue
+
+    if sel["do_clips"]:
+        if sel["ordered_ranges"]:
+            clip_duration = sum(max(0.0, e - s) for s, e, _ in sel["ordered_ranges"])
+        else:
+            clip_duration = sum(
+                max(0.0, s.get("duration") or (s["end"] - s["start"]))
+                for s in sel["clip_segments"]
+            )
+        src_size = int(meta.get("size") or 0)
+        if not src_size:
+            try:
+                src_size = source_file(meta).stat().st_size
+            except OSError:
+                src_size = 0
+        duration = float(meta.get("duration") or 0)
+        if not src_size:
+            clip_bytes = 0.0
+        elif duration > 0:
+            # 同一文件码率基本恒定，按时长比例估算最接近流复制结果
+            clip_bytes = src_size * min(1.0, clip_duration / duration)
+        else:
+            clip_bytes = float(src_size)
+        if not enc["use_copy"]:
+            clip_bytes *= 1.5
+        if sel["ordered_ranges"] and enc["use_copy"]:
+            clip_bytes *= 2
+        total += clip_bytes
+
+    return int(total * 1.05)
 
 
 def export_job(job_id: str, vid: str, params: dict) -> None:
@@ -455,51 +774,26 @@ def export_job(job_id: str, vid: str, params: dict) -> None:
             raise analyzer.AnalyzeError("还没有切分结果，请先执行切分")
         src = source_file(meta)
 
-        cfg = load_config()
-        out_root = resolve_export_dir(cfg, src, meta)
+        out_root = export_target(meta, params)
         space_check = check_output_dir(str(out_root))
         if not space_check["ok"]:
             raise analyzer.AnalyzeError(f"导出目录不可用：{space_check['message']}")
 
-        content = params.get("content") or "all"
-        try:
-            crf = int(params.get("crf", analyzer.DEFAULT_CRF))
-        except (TypeError, ValueError):
-            crf = analyzer.DEFAULT_CRF
-        # 限制在 0~28：0 为无损，其余为统一的 CRF 画质
-        crf = max(0, min(28, crf))
-        resolution = params.get("resolution") or "original"
-        if resolution not in ("original", "1080p", "720p"):
-            resolution = "original"
-        # 默认原画质导出：直接复制视频流，画质与原片完全一致。
-        # 只有用户主动选择重编码，或要求缩放分辨率时才走编码流程。
-        use_copy = bool(params.get("stream_copy", True)) and resolution == "original"
+        # 编码参数与片段选择统一走 helper，保证实际导出与体积估算口径一致
+        enc = export_encoding(params)
+        crf, resolution, use_copy = enc["crf"], enc["resolution"], enc["use_copy"]
+        sel = export_selection(meta, params)
+        content = sel["content"]
+        do_keyframes = sel["do_keyframes"]
+        do_clips = sel["do_clips"]
+        merge_text = sel["merge_text"]
+        chosen = sel["chosen"]
+        ordered_ranges = sel["ordered_ranges"]
+        clip_segments = sel["clip_segments"]
 
         if "has_audio" not in meta:
             meta["has_audio"] = bool(analyzer.probe(src).get("has_audio"))
         has_audio = bool(meta.get("has_audio"))
-
-        do_keyframes = content in ("all", "keyframes")
-        do_clips = content in ("all", "clips")
-
-        # 先解析要导出的片段，合并范围优先于勾选
-        merge_text = (params.get("merge") or "").strip()
-        chosen = set(params.get("segments") or [])
-        ordered_ranges = []
-        clip_segments = []
-        if do_clips:
-            if merge_text:
-                ordered_ranges = parse_merge_ranges(merge_text, segments)
-                if not ordered_ranges:
-                    raise analyzer.AnalyzeError(
-                        f"合并范围「{merge_text}」没有匹配到任何片段（共 {len(segments)} 段）"
-                    )
-            else:
-                clip_segments = [
-                    s for s in segments if (not chosen or s["index"] in chosen)
-                ]
-                if not clip_segments:
-                    raise analyzer.AnalyzeError("没有勾选要导出的片段")
 
         set_job(job_id, status="running", stage="准备导出", progress=0.02,
                 phase="export")
@@ -585,6 +879,81 @@ def export_job(job_id: str, vid: str, params: dict) -> None:
         set_job(job_id, status="error", stage="导出失败", error=str(e))
 
 
+def render_segments_job(job_id: str, vid: str, segments: list) -> None:
+    """按人工编辑后的分段重建关键帧预览。
+
+    当前版本的片段在导出时才生成，所以这里只重建关键帧缓存：
+    不重新跑画面分析，边界完全以用户编辑为准。先清空旧关键帧再按新顺序
+    三位编号重建，避免段数变少时残留旧文件。
+    """
+    try:
+        d = VIDEOS_DIR / vid
+        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+        src = source_file(meta)
+
+        set_job(job_id, status="pending", stage="等待中", progress=0.0, phase="keyframes")
+        check_cancel(job_id)
+        with ANALYZE_LOCK:
+            check_cancel(job_id)
+            set_job(job_id, status="running", stage="准备关键帧",
+                    progress=0.02, phase="keyframes")
+
+            # 从这里开始不再响应取消：关键帧目录已经清空，中途停下会留下半成品
+            kf_dir = keyframe_dir(vid)
+            if kf_dir.exists():
+                shutil.rmtree(kf_dir, ignore_errors=True)
+            kf_dir.mkdir(parents=True, exist_ok=True)
+
+            total = len(segments)
+            kf_done = 0
+            kf_lock = threading.Lock()
+
+            def make_keyframe(seg: dict):
+                nonlocal kf_done
+                mid = seg["start"] + seg["duration"] * 0.5
+                name = f"{seg['index']:03d}.jpg"
+                ok = analyzer.extract_thumb(src, mid, kf_dir / name, width=640)
+                seg["keyframe"] = name if ok else ""
+                seg["clip"] = ""
+                with kf_lock:
+                    kf_done += 1
+                    set_job(job_id, progress=round(0.02 + 0.96 * kf_done / max(1, total), 4),
+                            stage=f"提取关键帧 {kf_done}/{total}")
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(make_keyframe, segments))
+
+            meta.update({
+                "segments": segments,
+                "status": "segmented",
+                "edited_at": time.time(),
+                # 分段变了，之前的导出结果不再对应当前分段
+                "export_dir": "",
+                "export_params": None,
+                "exported_at": 0,
+            })
+            save_meta(vid, meta)
+            set_job(job_id, status="done", progress=1.0, stage="完成", phase="done",
+                    result={"segment_count": total})
+    except JobCancelled:
+        try:
+            meta = json.loads((VIDEOS_DIR / vid / "meta.json").read_text(encoding="utf-8"))
+            meta["status"] = "segmented" if meta.get("segments") else "imported"
+            save_meta(vid, meta)
+        except Exception:
+            pass
+        set_job(job_id, status="cancelled", stage="已取消", error=None)
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        try:
+            meta = json.loads((VIDEOS_DIR / vid / "meta.json").read_text(encoding="utf-8"))
+            meta["status"] = "error"
+            save_meta(vid, meta)
+        except Exception:
+            pass
+        set_job(job_id, status="error", stage="处理失败", error=str(e))
+
+
 # ---------------------------------------------------------------- API
 
 class AnalyzeBody(BaseModel):
@@ -592,6 +961,16 @@ class AnalyzeBody(BaseModel):
     preset: str = analyzer.DEFAULT_PRESET
     sensitivity: int = analyzer.DEFAULT_SENSITIVITY
     min_duration: Optional[float] = None
+
+
+class SegmentItem(BaseModel):
+    start: float
+    end: float
+
+
+class SegmentsBody(BaseModel):
+    """人工编辑后的完整分段列表：按时间顺序、首尾相接。"""
+    segments: List[SegmentItem]
 
 
 class ConfigBody(BaseModel):
@@ -616,6 +995,9 @@ class ExportBody(BaseModel):
     resolution: str = "original"
     segments: list[int] = []
     merge: str = ""
+    package_name: str = ""
+    export_mode: Optional[str] = None
+    custom_dir: str = ""
 
 
 @app.get("/api/health")
@@ -691,6 +1073,12 @@ def _iter_video_metas():
 def list_videos():
     items = []
     for meta in _iter_video_metas():
+        # 源文件不存在的素材不展示：预览/切分/导出全都不可用，留着只会刷 404。
+        # 数据不动，引用的原文件若之后重新可达（如移动硬盘插回）会自动恢复显示。
+        try:
+            source_file(meta)
+        except HTTPException:
+            continue
         segs = meta.get("segments", [])
         items.append({
             "id": meta["id"],
@@ -844,7 +1232,7 @@ async def upload_video(
     sensitivity: int = Form(analyzer.DEFAULT_SENSITIVITY),
     min_duration: Optional[float] = Form(None),
 ):
-    """拖拽 / 粘贴导入：浏览器拿不到原始路径，复制一份到项目 data 目录。
+    """拖拽 / 粘贴导入：浏览器拿不到原始路径，复制一份到项目 media/imports。
 
     导入后不自动分析，由用户在前端选择要处理的素材后再执行切分。
     """
@@ -856,12 +1244,13 @@ async def upload_video(
     vid = uuid.uuid4().hex[:12]
     d = VIDEOS_DIR / vid
     d.mkdir(parents=True, exist_ok=True)
-    source_name = f"source{ext}"
-    dest = d / source_name
+    # 副本统一收口到 media/imports/{文件名}_{id前6位}{ext}，按目录分类管理
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(original).stem).strip(" .") or "video"
+    dest = MEDIA_IMPORTS / f"{stem}_{vid[:6]}{ext}"
     # 先写 .part 临时文件，完整收完后再原子改名：
     # 这样上传中断不会留下"看起来像完整视频"的半成品；
-    # 任何失败只删除本次新建的 vid 目录，绝不触碰已有素材。
-    part = d / (source_name + ".part")
+    # 任何失败只删除本次新建的 vid 目录与临时文件，绝不触碰已有素材。
+    part = dest.with_name(dest.name + ".part")
 
     size = 0
     try:
@@ -877,17 +1266,19 @@ async def upload_video(
         part.replace(dest)
         info = analyzer.probe(dest)
     except HTTPException:
+        part.unlink(missing_ok=True)
         shutil.rmtree(d, ignore_errors=True)
         raise
     except Exception as e:  # noqa: BLE001
         # 客户端断开、服务重启、磁盘写入失败等都会走到这里
+        part.unlink(missing_ok=True)
         shutil.rmtree(d, ignore_errors=True)
         raise HTTPException(400, f"上传中断或视频无法解析：{e}")
 
     meta = {
         "id": vid,
         "name": original,
-        "source": source_name,
+        "source_path": str(dest),
         "duration": round(info["duration"], 3),
         "width": info["width"],
         "height": info["height"],
@@ -927,20 +1318,63 @@ def get_video_thumb(vid: str):
                         headers={"Cache-Control": "public, max-age=86400"})
 
 
+# 导出目录里本工具生成的文件名规则：删除素材时只清理这些文件，其余一律保留
+EXPORT_KEYFRAME_RE = re.compile(r"^\d{3,}\.jpg$")
+EXPORT_CLIP_RE = re.compile(r"^(\d{3,}\.mp4|merged_.*\.mp4)$")
+
+
+def cleanup_export_outputs(meta: dict) -> list:
+    """删除素材时清理本工具生成的导出产物，绝不碰用户自己放进去的文件。
+
+    只删除 keyframes/ 下数字命名的 jpg 与 clips/ 下数字命名的 mp4、
+    merged_*.mp4；目录只有变空才会被移除。返回因含其他文件而保留下来的
+    路径，供接口提示用户。
+    """
+    out = meta.get("export_dir")
+    if not out:
+        return []
+    folder = Path(out)
+    # 包名由用户命名，不再按固定模式校验；安全靠下面的白名单文件规则兜底
+    kept = []
+    for sub, pattern in (("keyframes", EXPORT_KEYFRAME_RE), ("clips", EXPORT_CLIP_RE)):
+        sub_dir = folder / sub
+        if not sub_dir.is_dir():
+            continue
+        for f in sub_dir.iterdir():
+            if f.is_file() and pattern.match(f.name):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+        try:
+            sub_dir.rmdir()
+        except OSError:
+            kept.append(str(sub_dir))
+    try:
+        folder.rmdir()
+    except OSError:
+        kept.append(str(folder))
+    return kept
+
+
 @app.delete("/api/videos/{vid}")
 def delete_video(vid: str):
     meta = load_meta(vid)
-    out = meta.get("export_dir")
-    if out:
-        # 只删除本工具生成的那个素材子文件夹，避免误删用户自选目录里的其他内容
-        out_path = Path(out).resolve()
-        folder = output_folder_name(meta["name"], vid)
-        if out_path.name == folder:
-            shutil.rmtree(out_path, ignore_errors=True)
+    # 导出目录里只清理本工具生成的文件，用户放进去的内容原样保留
+    kept = cleanup_export_outputs(meta)
     drop_video_jobs(vid)
-    # 引用式导入不删除源视频；项目目录里的复制文件随目录一起清理
+    # 拖拽/粘贴导入的副本在 media/imports 下，属于本工具生成，随素材一起清理；
+    # 路径引用的原文件绝不动
+    sp = meta.get("source_path")
+    if sp:
+        try:
+            copy_file = Path(sp).resolve()
+            if copy_file.is_relative_to(MEDIA_IMPORTS.resolve()):
+                copy_file.unlink(missing_ok=True)
+        except OSError:
+            pass
     shutil.rmtree(video_dir(vid), ignore_errors=True)
-    return {"ok": True}
+    return {"ok": True, "kept": kept}
 
 
 @app.post("/api/videos/{vid}/analyze")
@@ -972,10 +1406,73 @@ def start_export(vid: str, body: ExportBody):
         "resolution": body.resolution,
         "segments": body.segments,
         "merge": body.merge,
+        "package_name": body.package_name,
+        "export_mode": body.export_mode,
+        "custom_dir": body.custom_dir,
     }
+    # 导出前先估算体积并检查目标磁盘空间，不够就直接拒绝，避免写满中途失败
+    try:
+        estimated = estimate_export_bytes(meta, params)
+    except analyzer.AnalyzeError as e:
+        raise HTTPException(400, str(e))
+    # unique=True：同名包自动追加序号，最终包目录随任务写死，估算与实际一致
+    try:
+        target = export_target(meta, params, unique=True)
+    except analyzer.AnalyzeError as e:
+        raise HTTPException(400, str(e))
+    check = check_output_dir(str(target), required_bytes=estimated)
+    if not check["ok"]:
+        raise HTTPException(400, check["message"])
+    params["package_name"] = target.name
+    params["export_mode"] = "custom" if target.parent != DEFAULT_OUTPUT_ROOT else "outputs"
+    params["custom_dir"] = str(target.parent)
     job_id = create_job(vid, job_type="export", phase="export")
     threading.Thread(target=export_job, args=(job_id, vid, params), daemon=True).start()
-    return {"job_id": job_id}
+    return {"job_id": job_id, "target": str(target)}
+
+
+@app.post("/api/videos/{vid}/export/estimate")
+def estimate_export(vid: str, body: ExportBody):
+    """导出前的体积与磁盘剩余空间预估，供界面实时提示。"""
+    meta = load_meta(vid)
+    if not meta.get("segments"):
+        raise HTTPException(400, "还没有切分结果，请先执行切分")
+    params = {
+        "content": body.content,
+        "stream_copy": body.stream_copy,
+        "crf": body.crf,
+        "resolution": body.resolution,
+        "segments": body.segments,
+        "merge": body.merge,
+        "package_name": body.package_name,
+        "export_mode": body.export_mode,
+        "custom_dir": body.custom_dir,
+    }
+    try:
+        estimated = estimate_export_bytes(meta, params)
+    except analyzer.AnalyzeError as e:
+        raise HTTPException(400, str(e))
+    target = export_target(meta, params)
+    # 估算不建目录（create=False），否则会占掉用户想用的包名，实际导出被迫加序号
+    check = check_output_dir(str(target), create=False)
+    if not check["ok"]:
+        return {
+            "ok": False, "estimated": estimated, "free": 0, "enough": True,
+            "target": str(target), "message": check["message"],
+        }
+    free = int(check.get("free", 0))
+    # 体积或剩余空间未知时不做拦截，导出时后端仍会再校验一次
+    enough = (not estimated) or (not free) or free >= estimated
+    message = ""
+    if not enough:
+        message = (
+            f"磁盘空间不足：预计需要约 {estimated / 1024 ** 3:.2f} GB，"
+            f"当前剩余 {free / 1024 ** 3:.2f} GB"
+        )
+    return {
+        "ok": True, "estimated": estimated, "free": free,
+        "enough": enough, "target": str(target), "message": message,
+    }
 
 
 def _video_names() -> dict:
@@ -1018,6 +1515,35 @@ def list_jobs(status: Optional[str] = None, video_id: Optional[str] = None, limi
         items = items[:limit]
     names = _video_names()
     return {"items": [public_job(j, names) for j in items], "total": len(items)}
+
+
+@app.post("/api/videos/{vid}/segments")
+def apply_segments(vid: str, body: SegmentsBody):
+    """应用人工编辑后的分段：校验边界后异步重建关键帧。
+
+    前端只在用户点「应用修改」时调用，平时拖动切点都停留在本地草稿，
+    避免频繁触发 ffmpeg 抽帧。片段在导出时按新分段生成。
+    """
+    meta = load_meta(vid)
+    if not meta.get("segments"):
+        raise HTTPException(400, "该素材还没有切分结果，请先执行切分")
+    with JOBS_LOCK:
+        busy = any(
+            j.get("video_id") == vid and j.get("status") not in JOB_FINAL_STATUS
+            for j in JOBS.values()
+        )
+    if meta.get("status") == "analyzing" or busy:
+        raise HTTPException(409, "该素材有任务正在进行，请稍后再试")
+    duration = float(meta.get("duration") or 0)
+    segments = normalize_segments(body.segments, duration)
+
+    meta["status"] = "analyzing"
+    save_meta(vid, meta)
+
+    job_id = create_job(vid, "render", "keyframes")
+    threading.Thread(target=render_segments_job, args=(job_id, vid, segments),
+                     daemon=True).start()
+    return {"job_id": job_id, "segment_count": len(segments)}
 
 
 @app.get("/api/jobs/{job_id}")
@@ -1095,6 +1621,77 @@ def get_clip(vid: str, name: str, request: Request):
 def get_video_file(vid: str, request: Request):
     p = source_file(load_meta(vid))
     return video_range_response(p, request)
+
+
+# ---------------------------------------------------------------- 音频波形
+
+WAVEFORM_BUCKETS = 2000
+
+
+def waveform_cache_path(vid: str) -> Path:
+    return VIDEOS_DIR / vid / "waveform.json"
+
+
+def analyze_waveform(src: Path, duration: float) -> dict:
+    """提取音频并压缩成固定数量的峰值，供时间轴绘制波形。
+
+    以 8kHz 单声道读取 PCM，每个桶取绝对值峰值并归一化到 0~1。
+    无音轨或解码失败都返回 has_audio=False，前端据此显示占位。
+    """
+    try:
+        proc = subprocess.run(
+            [analyzer.FFMPEG, "-v", "error", "-i", str(src), "-vn",
+             "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=True, timeout=300,
+        )
+    except Exception:  # noqa: BLE001
+        return {"has_audio": False, "peaks": [], "buckets": 0,
+                "duration": round(float(duration or 0), 3)}
+    raw = proc.stdout
+    if not raw:
+        return {"has_audio": False, "peaks": [], "buckets": 0,
+                "duration": round(float(duration or 0), 3)}
+
+    samples = np.frombuffer(raw, dtype=np.int16)
+    total = len(samples)
+    if total == 0:
+        return {"has_audio": False, "peaks": [], "buckets": 0,
+                "duration": round(float(duration or 0), 3)}
+
+    buckets = min(WAVEFORM_BUCKETS, total)
+    edges = np.linspace(0, total, buckets + 1).astype(int)
+    peaks = []
+    for i in range(buckets):
+        # 转 float32 再取绝对值，避免 int16 最小值取负后溢出
+        chunk = samples[edges[i]:edges[i + 1]].astype(np.float32)
+        peaks.append(float(np.abs(chunk).max()) if chunk.size else 0.0)
+    top = max(peaks) or 1.0
+    peaks = [round(p / top, 3) for p in peaks]
+    return {
+        "has_audio": True,
+        "peaks": peaks,
+        "buckets": buckets,
+        "duration": round(float(duration or 0), 3),
+    }
+
+
+@app.get("/api/videos/{vid}/waveform")
+def get_waveform(vid: str):
+    """返回时间轴波形数据；首次请求时提取并缓存，之后直接读缓存。"""
+    meta = load_meta(vid)
+    cache = waveform_cache_path(vid)
+    if cache.exists():
+        try:
+            return json.loads(cache.read_text(encoding="utf-8-sig"))
+        except Exception:
+            pass  # 缓存损坏时重新生成
+    data = analyze_waveform(source_file(meta), meta.get("duration", 0))
+    try:
+        cache.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    return data
 
 
 @app.post("/api/videos/{vid}/open-folder")

@@ -1,6 +1,6 @@
 <script setup>
-import { computed, inject, reactive, watch } from 'vue'
-import { api, fmtTime, fmtFree } from '../../api'
+import { computed, inject, onUnmounted, reactive, watch } from 'vue'
+import { api, fmtTime, fmtFree, fmtSize } from '../../api'
 
 const app = inject('app')
 
@@ -36,6 +36,82 @@ const mergeHint = computed(() => {
   if (!String(app.mergeText || '').trim()) return '留空则按勾选逐段导出'
   if (!app.mergeCount) return '没有匹配到当前分段，请检查格式，如 1-3,5,7-9'
   return `将合并 ${app.mergeCount} 段为一个文件，按顺序拼接；留空则按勾选逐段导出`
+})
+
+// ---------------------------------------------------------------- 体积预估
+// 参数变化时防抖请求后端估算，导出前就能看到目标磁盘是否放得下
+const estimate = reactive({
+  loading: false,
+  checked: false,
+  estimated: 0,
+  free: 0,
+  enough: true,
+  message: ''
+})
+let estimateTimer = null
+let estimateSeq = 0
+
+const exportBlocked = computed(() => estimate.checked && !estimate.enough)
+
+async function runEstimate() {
+  if (!app.video || !app.segments.length) return
+  const seq = ++estimateSeq
+  estimate.loading = true
+  try {
+    const res = await api.estimateExport(app.video.id, {
+      content: app.exportContent,
+      stream_copy: app.exportCopy,
+      crf: app.exportCrf,
+      resolution: app.exportResolution,
+      segments: [...app.selectedSegments],
+      merge: String(app.mergeText || '').trim(),
+      package_name: String(app.packageName || '').trim(),
+      export_mode: app.exportMode,
+      custom_dir: String(app.customDir || '').trim()
+    })
+    if (seq !== estimateSeq) return
+    estimate.checked = true
+    estimate.estimated = res.estimated || 0
+    estimate.free = res.free || 0
+    estimate.enough = res.enough !== false
+    estimate.message = res.message || ''
+  } catch (e) {
+    // 估算失败不阻塞导出，导出时后端仍会做硬校验
+    if (seq === estimateSeq) {
+      estimate.checked = false
+      estimate.message = ''
+    }
+  } finally {
+    if (seq === estimateSeq) estimate.loading = false
+  }
+}
+
+function scheduleEstimate() {
+  if (estimateTimer) clearTimeout(estimateTimer)
+  estimateTimer = setTimeout(runEstimate, 400)
+}
+
+watch(
+  () => [
+    app.currentId,
+    app.exportContent,
+    app.exportCopy,
+    app.exportCrf,
+    app.exportResolution,
+    app.exportMode,
+    String(app.customDir || ''),
+    String(app.packageName || ''),
+    String(app.mergeText || ''),
+    app.selectedSegments.join(','),
+    app.segments.length
+  ],
+  scheduleEstimate,
+  { immediate: true }
+)
+
+onUnmounted(() => {
+  if (estimateTimer) clearTimeout(estimateTimer)
+  estimateSeq++
 })
 </script>
 
@@ -92,10 +168,19 @@ const mergeHint = computed(() => {
     </div>
     <p class="hint">原始不缩放，可原画质导出；1080p / 720p 需要重编码缩放。</p>
 
+    <div class="group-title">导出包名</div>
+    <input
+      v-model="app.packageName"
+      type="text"
+      spellcheck="false"
+      placeholder="默认为素材名，可自行命名"
+    />
+    <p class="hint">同一位置的同名包会自动追加序号（-2、-3…），不会覆盖旧导出。</p>
+
     <div class="group-title">输出位置</div>
     <label class="radio-row">
-      <input v-model="app.exportMode" type="radio" value="subfolder" />
-      <span>原目录子文件夹</span>
+      <input v-model="app.exportMode" type="radio" value="outputs" />
+      <span>项目 outputs 目录</span>
     </label>
     <label class="radio-row">
       <input v-model="app.exportMode" type="radio" value="custom" />
@@ -113,9 +198,7 @@ const mergeHint = computed(() => {
         {{ app.pickingDir ? '…' : '选择…' }}
       </button>
     </div>
-    <p class="hint">
-      {{ app.exportRootHint }}<template v-if="app.config"> · 磁盘剩余 {{ fmtFree(app.config.free) }}</template>
-    </p>
+    <p class="hint">{{ app.exportRootHint }}</p>
 
     <template v-if="app.exportContent !== 'keyframes'">
       <div class="group-title">
@@ -174,13 +257,32 @@ const mergeHint = computed(() => {
       </template>
     </template>
 
+    <!-- 导出前连通性检查：预计体积 vs 目标磁盘剩余 -->
+    <div
+      v-if="app.video && app.segments.length"
+      class="space-box"
+      :class="{ bad: exportBlocked }"
+    >
+      <div class="space-line">
+        <span>预计体积</span>
+        <b class="mono">{{ estimate.checked ? fmtSize(estimate.estimated) : '—' }}</b>
+      </div>
+      <div class="space-line">
+        <span>目标磁盘剩余</span>
+        <b class="mono">{{ estimate.free ? fmtFree(estimate.free) : '—' }}</b>
+      </div>
+      <p v-if="estimate.loading" class="space-msg">正在估算…</p>
+      <p v-else-if="estimate.checked && !estimate.enough" class="space-msg">{{ estimate.message }}</p>
+      <p v-else-if="estimate.checked" class="space-msg ok">空间充足，可以导出</p>
+    </div>
+
     <button
       class="primary mt"
       style="width: 100%"
-      :disabled="app.processing || !app.video || !app.segments.length"
+      :disabled="app.processing || !app.video || !app.segments.length || exportBlocked"
       @click="app.runExport()"
     >
-      {{ app.processing ? '处理中…' : '开始导出' }}
+      {{ app.processing ? '处理中…' : exportBlocked ? '磁盘空间不足' : '开始导出' }}
     </button>
 
     <template v-if="app.video && app.video.export_dir">
@@ -330,5 +432,48 @@ const mergeHint = computed(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* 体积 / 剩余空间预览 */
+.space-box {
+  margin-top: 12px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+
+.space-box.bad {
+  border-color: #7a2f2f;
+  background: rgba(122, 47, 47, 0.12);
+}
+
+.space-line {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 2px 0;
+  font-size: 11.5px;
+  color: var(--sub);
+}
+
+.space-line b {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.space-msg {
+  margin: 6px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--sub);
+}
+
+.space-msg.ok {
+  color: #5fa87a;
+}
+
+.space-box.bad .space-msg {
+  color: #e08585;
 }
 </style>

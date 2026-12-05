@@ -13,8 +13,8 @@ __pycache__/
 *.pyc
 *.pyo
 
-# 运行时数据（导入素材的本地缓存）
-backend/data/
+# 运行时数据（导入副本与工程数据）
+media/
 outputs/
 samples/
 config.json

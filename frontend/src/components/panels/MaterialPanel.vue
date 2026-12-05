@@ -1,29 +1,53 @@
 <script setup>
-import { inject, reactive } from 'vue'
+import { inject, onUnmounted, reactive, ref } from 'vue'
 import { api, fmtDuration } from '../../api'
 
 const app = inject('app')
 
 // 缩略图加载失败的素材用深色占位
 const failed = reactive({})
+
+// 「选择素材」下拉菜单：选文件 / 选文件夹，点击面板其他区域时自动收起
+const pickMenuOpen = ref(false)
+const pickWrap = ref(null)
+
+function togglePickMenu() {
+  pickMenuOpen.value = !pickMenuOpen.value
+}
+
+function pickAndClose(mode) {
+  pickMenuOpen.value = false
+  app.pickPaths(mode)
+}
+
+function onDocClick(e) {
+  if (pickWrap.value && !pickWrap.value.contains(e.target)) pickMenuOpen.value = false
+}
+document.addEventListener('mousedown', onDocClick)
+onUnmounted(() => document.removeEventListener('mousedown', onDocClick))
 </script>
 
 <template>
   <div class="panel-body">
     <div class="group-title">导入素材</div>
-    <input
-      v-model="app.inputPath"
-      type="text"
-      class="mono"
-      spellcheck="false"
-      placeholder="视频或文件夹路径"
-      @keyup.enter="app.importPathInput()"
-    />
-    <div class="row mt">
-      <button :disabled="app.pickingDir" @click="app.pickPaths('files')">
-        {{ app.pickingDir ? '选择中…' : '选择文件…' }}
-      </button>
-      <button :disabled="app.pickingDir" @click="app.pickPaths('dir')">选择文件夹…</button>
+    <div class="row import-row">
+      <input
+        v-model="app.inputPath"
+        type="text"
+        class="mono"
+        spellcheck="false"
+        placeholder="视频或文件夹路径"
+        @keyup.enter="app.importPathInput()"
+      />
+      <div ref="pickWrap" class="pick-wrap">
+        <button :disabled="app.pickingDir" @click="togglePickMenu">
+          {{ app.pickingDir ? '选择中…' : '选择素材' }}
+        </button>
+        <div v-if="pickMenuOpen" class="pick-menu">
+          <button class="pick-item" @click="pickAndClose('files')">选择文件…</button>
+          <button class="pick-item" @click="pickAndClose('dir')">选择文件夹…</button>
+        </div>
+      </div>
     </div>
     <button
       class="primary mt"
@@ -75,6 +99,54 @@ const failed = reactive({})
 </template>
 
 <style scoped>
+<style scoped>
+.import-row {
+  display: flex;
+  gap: 8px;
+}
+
+.import-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 「选择素材」按钮 + 下拉菜单 */
+.pick-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.pick-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 128px;
+  background: #1a202b;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  z-index: 30;
+}
+
+.pick-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  padding: 7px 10px;
+  color: var(--text);
+  font-size: 12.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pick-item:hover {
+  background: rgba(79, 140, 255, 0.14);
+}
+
 .import-bar {
   height: 5px;
   border-radius: 999px;

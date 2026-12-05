@@ -35,21 +35,50 @@ const app = reactive({
   dragging: false,
   error: '',
   toastType: 'error',
+  // 切点编辑：编辑期间 segments 用 draftSegments，点「应用修改」才写回后端
+  editMode: false,
+  draftSegments: [],
+  editHistory: [],
+  editRedo: [],
+  applying: false,
   exportContent: 'all',
   exportCopy: true,
   exportCrf: 16,
   exportResolution: 'original',
-  exportMode: 'subfolder',
+  exportMode: 'outputs',
   customDir: '',
+  packageName: '',
   selectedSegments: [],
   mergeText: '',
   currentTime: 0,
+  // 预览：playing 由 video 的 play/pause 事件驱动；previewSegId 为被选中循环的段
+  playing: false,
+  previewSegId: '',
+  waveform: null,
+  waveformLoading: false,
   ffmpegOk: false,
   playerEl: null
 })
 
 // ---------------------------------------------------------------- 计算属性
-app.segments = computed(() => (app.video && app.video.segments) || [])
+// 编辑期间对外暴露草稿，时间轴 / 卡片 / 播放器高亮都基于同一份数据
+app.segments = computed(() => {
+  if (app.editMode) return app.draftSegments
+  return (app.video && app.video.segments) || []
+})
+
+// 草稿与已保存分段的边界是否不同（段数变化也算）
+app.dirty = computed(() => {
+  if (!app.editMode) return false
+  const orig = (app.video && app.video.segments) || []
+  const cur = app.draftSegments
+  if (cur.length !== orig.length) return true
+  return cur.some(
+    (s, i) => Math.abs(s.start - orig[i].start) > 0.001 || Math.abs(s.end - orig[i].end) > 0.001
+  )
+})
+
+app.canEditSegments = computed(() => app.editMode && !!app.video && !app.processing)
 
 // 当前素材是否有进行中的任务（切分 / 导出）
 app.busy = computed(() =>
@@ -57,7 +86,7 @@ app.busy = computed(() =>
 )
 
 app.processing = computed(
-  () => app.busy || (app.video && app.video.status === 'analyzing')
+  () => app.applying || app.busy || (app.video && app.video.status === 'analyzing')
 )
 
 app.progressPct = computed(() => Math.round((app.job && app.job.progress ? app.job.progress : 0) * 100))
@@ -66,17 +95,27 @@ app.currentSeg = computed(
   () => app.segments.find((s) => app.currentTime >= s.start && app.currentTime < s.end) || null
 )
 
-app.activeId = computed(() => (app.currentSeg ? app.currentSeg.id : ''))
+// 被选中循环预览的段；卡片高亮优先跟随它
+app.previewSeg = computed(
+  () => app.segments.find((s) => s.id === app.previewSegId) || null
+)
+
+app.activeId = computed(
+  () => app.previewSegId || (app.currentSeg ? app.currentSeg.id : '')
+)
 
 app.fileUrl = computed(() => (app.currentId ? api.fileUrl(app.currentId) : ''))
 
 app.tabTitle = computed(() => TAB_TITLES[app.tab] || '素材')
 
 app.exportRootHint = computed(() => {
+  const pkg = String(app.packageName || '').trim()
   if (app.exportMode === 'custom') {
-    return app.customDir ? `输出到自定义目录：${app.customDir}` : '尚未选择自定义目录'
+    return app.customDir
+      ? `输出到 ${app.customDir}\\${pkg || '(包名)'}（clips/ 与 keyframes/）`
+      : '尚未选择自定义目录'
   }
-  return '输出到原片所在目录下的子文件夹（keyframes/ 与 clips/）'
+  return `输出到项目 outputs\\${pkg || '(包名)'}（clips/ 与 keyframes/）`
 })
 
 app.hasRunning = computed(() => app.jobs.some((j) => RUNNING.includes(j.status)))
@@ -124,8 +163,10 @@ app.loadConfig = async () => {
     app.config = cfg
     app.presets = cfg.presets || []
     app.sensitivityFactors = cfg.sensitivity_factors || {}
-    app.exportMode = cfg.export_mode || 'subfolder'
-    app.customDir = cfg.custom_dir || ''
+    // 输出位置按用户要求不跨启动记忆：每次启动第一次导出时重新选择，
+    // 选定后本会话内沿用（customDir 只存在前端内存里）
+    app.exportMode = 'outputs'
+    app.customDir = ''
     if (app.presets.length && !app.presets.some((p) => p.id === app.presetId)) {
       app.presetId = app.presets[0].id
     }
@@ -156,6 +197,13 @@ app.loadVideo = async (id) => {
     const v = await api.getVideo(id)
     if (app.currentId !== id) return
     app.video = v
+    // 编辑中没有未保存修改时跟随最新分段；有修改则保留草稿，避免任务刷新冲掉编辑
+    if (app.editMode && !app.dirty) app.resetSegDraft()
+    // 分段变化后旧的预览选中可能已经不存在
+    if (app.previewSegId && !(v.segments || []).some((s) => s.id === app.previewSegId)) {
+      app.previewSegId = ''
+    }
+    app.loadWaveform(id)
     // 刷新后默认勾选全部分段，导出面板直接可用
     app.selectedSegments = (v.segments || []).map((s) => s.index)
     if (v.params && v.params.preset && app.presets.some((p) => p.id === v.params.preset)) {
@@ -170,12 +218,24 @@ app.loadVideo = async (id) => {
 app.selectVideo = async (id) => {
   if (!id) return
   if (id === app.currentId && app.video) return
+  if (app.editMode) {
+    if (app.dirty && !window.confirm('当前有未应用的切点修改，切换后将丢失，继续吗？')) return
+    app.exitSegEdit(true)
+  }
   app.currentId = id
   app.video = null
   app.job = null
   app.currentTime = 0
   app.selectedSegments = []
   app.mergeText = ''
+  app.previewSegId = ''
+  app.waveform = null
+  app.playing = false
+  // 每次导出需要用户命名包：切换素材时预填素材名作为默认包名，可手动修改
+  const meta = app.videos.find((v) => v.id === id)
+  if (meta) {
+    app.packageName = String(meta.name || '').replace(/\.[^.]+$/, '').replace(/[<>:"/\\|?*]/g, '_')
+  }
   await app.loadVideo(id)
 }
 
@@ -184,6 +244,7 @@ app.runAnalysis = async () => {
   if (!app.video) { app.setError('请先在「素材」中选择一个素材'); return }
   if (app.processing) return
   if (app.segments.length && !window.confirm('重新切分会覆盖当前分段，继续吗？')) return
+  if (app.editMode) app.exitSegEdit(true)
   app.setError('')
   try {
     await api.analyze(app.video.id, { preset: app.presetId, sensitivity: app.sensitivity })
@@ -195,6 +256,7 @@ app.runAnalysis = async () => {
 
 app.runExport = async () => {
   if (!app.video) { app.setError('请先在「素材」中选择一个素材'); app.tab = 'media'; return }
+  if (app.dirty) { app.setError('有未应用的切点修改，请先应用或放弃修改再导出'); app.tab = 'shot'; return }
   if (!app.segments.length) { app.setError('还没有切分结果，请先在「分镜」中执行切分'); app.tab = 'shot'; return }
   if (app.processing) return
   if (app.exportContent !== 'keyframes') {
@@ -209,21 +271,16 @@ app.runExport = async () => {
   }
   app.setError('')
   try {
-    const cfg = app.config || {}
-    const modeChanged = app.exportMode !== cfg.export_mode
-    const dirChanged = String(app.customDir || '').trim() !== String(cfg.custom_dir || '').trim()
-    if (modeChanged || dirChanged) {
-      const saved = await api.saveConfig({ export_mode: app.exportMode, custom_dir: app.customDir })
-      app.config = { ...(app.config || {}), export_mode: saved.export_mode, custom_dir: saved.custom_dir, free: saved.free }
-      app.customDir = saved.custom_dir
-    }
     await api.exportVideo(app.video.id, {
       content: app.exportContent,
       stream_copy: app.exportCopy,
       crf: app.exportCrf,
       resolution: app.exportResolution,
       segments: [...app.selectedSegments],
-      merge: String(app.mergeText || '').trim()
+      merge: String(app.mergeText || '').trim(),
+      package_name: String(app.packageName || '').trim(),
+      export_mode: app.exportMode,
+      custom_dir: String(app.customDir || '').trim()
     })
     app.startJobsPolling()
   } catch (e) {
@@ -321,11 +378,15 @@ app.uploadFiles = async (files) => {
 
 app.removeVideo = async (v) => {
   if (!v) return
-  if (!window.confirm(`移除「${v.name}」？会同时删除已导出的文件夹（不会删除源视频）。`)) return
+  if (app.editMode && app.currentId === v.id && app.dirty) {
+    if (!window.confirm('当前有未应用的切点修改，删除后将丢失，继续吗？')) return
+  }
+  if (app.editMode && app.currentId === v.id) app.exitSegEdit(true)
+  if (!window.confirm(`移除「${v.name}」？会清理本工具导出的关键帧与片段，不会删除源视频，也不会动导出目录里的其他文件。`)) return
   try {
     const idx = app.videos.findIndex((x) => x.id === v.id)
     const wasCurrent = app.currentId === v.id
-    await api.deleteVideo(v.id)
+    const res = await api.deleteVideo(v.id)
     await app.loadVideos()
     if (wasCurrent) {
       app.currentId = ''
@@ -335,6 +396,10 @@ app.removeVideo = async (v) => {
       app.selectedSegments = []
       const next = app.videos[Math.min(idx, app.videos.length - 1)] || null
       if (next) await app.selectVideo(next.id)
+    }
+    // 导出目录里还有用户自己的文件时，明确告知已保留的位置
+    if (res && res.kept && res.kept.length) {
+      app.setError(`素材已移除；导出目录中的其他文件已保留：${res.kept[0]}`, 'ok')
     }
   } catch (e) {
     app.setError(e.message)
@@ -360,6 +425,8 @@ app.refreshJobs = async () => {
       return prev && RUNNING.includes(prev) && !isRunning(j)
     })
     app.jobs = items
+    // 任务列表刷新到即说明应用请求已落地，解除提交中的锁定（后续由 status/jobs 接管）
+    if (app.applying) app.applying = false
     app.job = items.find((j) => j.video_id === app.currentId && isRunning(j)) || null
     prevStatus = new Map(items.map((j) => [j.id, j.status]))
     if (finished.length) {
@@ -408,18 +475,309 @@ app.deleteJob = async (j) => {
   }
 }
 
+// ---------------------------------------------------------------- 切点编辑
+// 所有拖动 / 拆分 / 合并只改本地草稿，点「应用修改」才提交后端重建关键帧
+const MIN_SEG = 0.2
+const round3 = (v) => Math.round(v * 1000) / 1000
+const cloneSegs = (list) => (list || []).map((s) => ({ ...s }))
+// 一次拖动只记一步历史，松手后撤销能整段回退
+let segDragSnapshot = null
+
+app.minSeg = MIN_SEG
+
+app.resetSegDraft = () => {
+  app.draftSegments = cloneSegs((app.video && app.video.segments) || [])
+  app.editHistory = []
+  app.editRedo = []
+  segDragSnapshot = null
+}
+
+app.startSegEdit = () => {
+  if (!app.video || app.processing || !app.segments.length) return
+  app.resetSegDraft()
+  app.editMode = true
+}
+
+// force=true 表示调用方已经确认过，不再弹确认框
+app.exitSegEdit = (force = false) => {
+  if (!app.editMode) return
+  if (!force && app.dirty && !window.confirm('放弃未应用的切点修改？')) return
+  app.editMode = false
+  app.draftSegments = []
+  app.editHistory = []
+  app.editRedo = []
+  segDragSnapshot = null
+}
+
+app.pushSegHistory = () => {
+  app.editHistory.push(cloneSegs(app.draftSegments))
+  if (app.editHistory.length > 50) app.editHistory.shift()
+  app.editRedo = []
+}
+
+app.beginBoundaryDrag = () => {
+  if (!app.editMode) return
+  segDragSnapshot = cloneSegs(app.draftSegments)
+}
+
+app.moveBoundary = (i, time) => {
+  if (!app.editMode) return
+  const segs = app.draftSegments
+  const a = segs[i]
+  const b = segs[i + 1]
+  if (!a || !b) return
+  if (segDragSnapshot) {
+    app.editHistory.push(segDragSnapshot)
+    if (app.editHistory.length > 50) app.editHistory.shift()
+    app.editRedo = []
+    segDragSnapshot = null
+  }
+  const lo = a.start + MIN_SEG
+  const hi = b.end - MIN_SEG
+  if (hi <= lo) return
+  const t = round3(Math.min(hi, Math.max(lo, Number(time) || 0)))
+  if (Math.abs(t - a.end) < 0.001) return
+  segs.splice(i, 1, { ...a, end: t, duration: round3(t - a.start), keyframe: '', clip: '' })
+  segs.splice(i + 1, 1, { ...b, start: t, duration: round3(b.end - t), keyframe: '', clip: '' })
+}
+
+function renumberDraft() {
+  app.draftSegments.forEach((seg, i) => { seg.index = i + 1 })
+}
+
+// 在 time 处新增切点，把所在段拆成两段
+app.splitAt = (time) => {
+  if (!app.editMode) return
+  const segs = app.draftSegments
+  const i = segs.findIndex((s) => time > s.start + MIN_SEG && time < s.end - MIN_SEG)
+  if (i < 0) return
+  app.pushSegHistory()
+  const seg = segs[i]
+  const t = round3(time)
+  const left = { ...seg, end: t, duration: round3(t - seg.start), keyframe: '', clip: '' }
+  const right = {
+    id: `seg_e${Date.now().toString(36)}${i}`,
+    index: 0,
+    start: t,
+    end: seg.end,
+    duration: round3(seg.end - t),
+    keyframe: '',
+    clip: ''
+  }
+  segs.splice(i, 1, left, right)
+  renumberDraft()
+}
+
+// 删除第 i 个切点，把两侧段合并
+app.mergeBoundary = (i) => {
+  if (!app.editMode) return
+  const segs = app.draftSegments
+  const a = segs[i]
+  const b = segs[i + 1]
+  if (!a || !b) return
+  app.pushSegHistory()
+  segs.splice(i, 2, { ...a, end: b.end, duration: round3(b.end - a.start), keyframe: '', clip: '' })
+  renumberDraft()
+}
+
+app.splitSegment = (seg) => {
+  if (seg) app.splitAt(seg.start + seg.duration / 2)
+}
+
+app.mergeSegment = (seg) => {
+  if (!seg || app.draftSegments.length < 2) return
+  const i = app.draftSegments.findIndex((s) => s.id === seg.id)
+  if (i < 0) return
+  app.mergeBoundary(i < app.draftSegments.length - 1 ? i : i - 1)
+}
+
+app.undoEdit = () => {
+  if (!app.editMode || !app.editHistory.length) return
+  app.editRedo.push(cloneSegs(app.draftSegments))
+  app.draftSegments = app.editHistory.pop()
+}
+
+app.redoEdit = () => {
+  if (!app.editMode || !app.editRedo.length) return
+  app.editHistory.push(cloneSegs(app.draftSegments))
+  app.draftSegments = app.editRedo.pop()
+}
+
+app.applySegEdits = async () => {
+  if (!app.video || !app.editMode || !app.dirty || app.processing) return
+  app.setError('')
+  app.applying = true
+  try {
+    await api.applySegments(
+      app.video.id,
+      app.draftSegments.map((s) => ({ start: s.start, end: s.end }))
+    )
+    app.exitSegEdit(true)
+    app.startJobsPolling()
+  } catch (e) {
+    app.applying = false
+    app.setError(e.message)
+  }
+}
+
+// 全局快捷键：编辑中的撤销/重做 + 播放控制；输入框内一律不拦截
+let rateRestore = 1
+
+function onKeydown(e) {
+  const tag = (e.target && e.target.tagName ? e.target.tagName : '').toLowerCase()
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') return
+  if (e.target && e.target.isContentEditable) return
+
+  const key = (e.key || '').toLowerCase()
+  const mod = e.ctrlKey || e.metaKey
+
+  if (app.editMode && mod && (key === 'z' || key === 'y')) {
+    e.preventDefault()
+    if (key === 'y' || e.shiftKey) app.redoEdit()
+    else app.undoEdit()
+    return
+  }
+  if (!app.video || mod || e.altKey) return
+
+  if (key === ' ') {
+    e.preventDefault()
+    app.togglePlay()
+  } else if (key === 'j') {
+    e.preventDefault()
+    app.nudge(-2)
+  } else if (key === 'k') {
+    e.preventDefault()
+    if (app.playerEl) app.playerEl.pause()
+  } else if (key === 'l') {
+    e.preventDefault()
+    if (app.playerEl) app.playerEl.play().catch(() => {})
+  } else if (key === 'arrowleft') {
+    // 按住 ← 临时 2 倍速播放（预览段存在时循环整段），松开恢复原速度
+    e.preventDefault()
+    if (!e.repeat && app.playerEl) {
+      rateRestore = app.playerEl.playbackRate
+      app.playerEl.playbackRate = 2
+      if (app.playerEl.paused) app.playerEl.play().catch(() => {})
+    }
+  } else if (key === ',') {
+    e.preventDefault()
+    app.stepFrame(-1)
+  } else if (key === '.') {
+    e.preventDefault()
+    app.stepFrame(1)
+  } else if (key === 'escape') {
+    app.previewSegId = ''
+  }
+}
+
+function onKeyup(e) {
+  if ((e.key || '').toLowerCase() === 'arrowleft' && app.playerEl) {
+    app.playerEl.playbackRate = rateRestore
+  }
+}
+
 // ---------------------------------------------------------------- 播放 / 片段
+// 定位；目标落在预览段之外时自动取消片段循环
 app.seek = (seconds, keepPaused = false) => {
   const el = app.playerEl
   if (!el) return
   const limit = Math.max(0, ((app.video && app.video.duration) || 0) - 0.05)
-  el.currentTime = Math.min(Math.max(0, Number(seconds) || 0), limit)
+  const t = Math.min(Math.max(0, Number(seconds) || 0), limit)
+  const seg = app.previewSeg
+  if (app.previewSegId && (!seg || t < seg.start - 0.1 || t > seg.end + 0.1)) {
+    app.previewSegId = ''
+  }
+  el.currentTime = t
   if (keepPaused) el.pause()
   else el.play().catch(() => {})
 }
 
+// 点击分段卡片：选中即循环播放该段
 app.seekSegment = (seg) => {
-  if (seg) app.seek(seg.start + 0.02)
+  if (!seg) return
+  app.previewSegId = seg.id
+  app.seek(seg.start + 0.02)
+}
+
+app.togglePlay = () => {
+  const el = app.playerEl
+  if (!el) return
+  if (el.paused) el.play().catch(() => {})
+  else el.pause()
+}
+
+// 按秒跳转，保持当前播放/暂停状态
+app.nudge = (delta) => {
+  const el = app.playerEl
+  if (!el) return
+  const limit = Math.max(0, (el.duration || 0) - 0.02)
+  const t = Math.min(limit, Math.max(0, el.currentTime + delta))
+  const seg = app.previewSeg
+  if (app.previewSegId && (!seg || t < seg.start - 0.02 || t > seg.end + 0.02)) {
+    app.previewSegId = ''
+  }
+  el.currentTime = t
+}
+
+// 逐帧步进：先暂停，避免播放推着画面走导致跳帧不准
+app.stepFrame = (dir) => {
+  const el = app.playerEl
+  if (!el) return
+  if (!el.paused) el.pause()
+  const fps = Number(app.video && app.video.fps) || 25
+  app.nudge(dir / fps)
+}
+
+app.onTimeUpdate = (t) => {
+  app.currentTime = t
+}
+
+// 片段循环：用 rAF 精确检查段尾，timeupdate 约 250ms 的间隔误差太大
+let loopRaf = null
+
+function tickLoop() {
+  loopRaf = null
+  const el = app.playerEl
+  const seg = app.previewSeg
+  if (!app.playing || !el) return
+  if (seg && el.currentTime >= seg.end - 0.03) {
+    el.currentTime = Math.max(0, seg.start + 0.01)
+  }
+  loopRaf = requestAnimationFrame(tickLoop)
+}
+
+function stopLoopWatch() {
+  if (loopRaf) {
+    cancelAnimationFrame(loopRaf)
+    loopRaf = null
+  }
+}
+
+app.onPlay = () => {
+  app.playing = true
+  if (!loopRaf) loopRaf = requestAnimationFrame(tickLoop)
+}
+
+app.onPause = () => {
+  app.playing = false
+  stopLoopWatch()
+}
+
+// 波形：后端按素材缓存，首次提取需要一两秒；用序号避免快速切换素材时旧响应覆盖
+let waveformSeq = 0
+app.loadWaveform = async (id) => {
+  const seq = ++waveformSeq
+  app.waveform = null
+  if (!id) return
+  app.waveformLoading = true
+  try {
+    const data = await api.getWaveform(id)
+    if (seq === waveformSeq) app.waveform = data
+  } catch (e) {
+    if (seq === waveformSeq) app.waveform = null
+  } finally {
+    if (seq === waveformSeq) app.waveformLoading = false
+  }
 }
 
 app.openClip = (seg) => {
@@ -512,6 +870,8 @@ onMounted(async () => {
   window.addEventListener('dragleave', onDragLeave)
   window.addEventListener('drop', onDrop)
   window.addEventListener('paste', onPaste)
+  window.addEventListener('keydown', onKeydown)
+  window.addEventListener('keyup', onKeyup)
 })
 
 onBeforeUnmount(() => {
@@ -522,6 +882,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('dragleave', onDragLeave)
   window.removeEventListener('drop', onDrop)
   window.removeEventListener('paste', onPaste)
+  window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('keyup', onKeyup)
+  stopLoopWatch()
 })
 </script>
 

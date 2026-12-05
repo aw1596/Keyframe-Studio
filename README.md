@@ -6,7 +6,7 @@
 
 ## 功能特性
 
-- **多种导入方式**：路径输入、选择文件 / 文件夹、拖拽、粘贴；路径导入直接引用原文件，不复制、秒完成
+- **多种导入方式**：路径输入、「选择素材」（文件 / 文件夹）、拖拽、粘贴；路径导入直接引用原文件，不复制、秒完成
 - **自动场景切分**：基于画面变化检测切割点，可调灵敏度，切分同时提取各段关键帧
 - **关键帧预览**：分镜页逐段查看关键帧；导出页每个片段显示关键帧缩略图卡片，导前即可确认内容
 - **原画质导出（默认）**：直接复制视频流，不重新编码，画质与原片完全一致、零损失
@@ -48,7 +48,7 @@ npm run dev
 
 ## 使用流程
 
-1. **导入素材**：在素材页输入视频路径回车，或点击「选择文件…」/「选择文件夹…」，也可直接拖拽 / 粘贴
+1. **导入素材**：在素材页输入视频路径回车，或点击「选择素材」按钮选择（「选择文件…」可 Ctrl 多选具体视频；「选择文件夹…」会扫描该文件夹第一层的全部视频，适合批量导入），也可直接拖拽 / 粘贴
 2. **场景切分**：在分镜页选择预设与灵敏度，点击切分；完成后查看各段关键帧
 3. **导出**：在导出页选择导出内容（全部 / 仅关键帧 / 仅片段）、画质模式、分辨率；勾选片段或填写合并范围，点击导出
 4. 打开输出文件夹查看结果
@@ -68,15 +68,19 @@ Keyframe Studio/
 ├── backend/            # FastAPI 后端（切分、关键帧、导出）
 ├── frontend/           # Vue 3 前端
 │   └── src/components/panels/   # 素材 / 分镜 / 导出 / 任务面板
+├── media/              # 素材与工程数据（不入库）
+│   ├── imports/        #   拖拽/粘贴导入的视频副本
+│   └── workspace/      #   每个素材的 meta / 缩略图 / 预览关键帧 / 波形缓存
+├── outputs/            # 导出结果（每次导出一个命名包：clips/ + keyframes/）
 ├── docs/               # 截图等文档资源
 └── samples/            # 本地测试视频（不入库）
 ```
 
 ## 说明
 
-- 导入的素材仅登记路径引用，不会复制或修改原文件
+- 路径导入仅登记引用，不复制原文件；拖拽 / 粘贴导入的副本统一存放在 `media/imports/`
 - 原画质导出按关键帧对齐切点，片段边界可能存在小幅偏差；需要帧级精确切点时改用重编码导出
-- 运行时缓存写入 `backend/data/`，删除素材即同步清理
+- 工程数据写入 `media/workspace/`，删除素材即同步清理
 
 ## 许可证
 
@@ -120,7 +124,7 @@ Open `http://localhost:5173`.
 
 ## Usage
 
-1. **Import** — type a video path, pick files / folder, or drag & drop
+1. **Import** — type a video path, click "选择素材" to pick files (Ctrl for multiple) or a folder (scans its first level for videos), or drag & drop
 2. **Split** — choose preset & sensitivity, run scene detection
 3. **Export** — choose content (all / keyframes only / clips only), quality mode, resolution; select clips or type a merge range
 4. Open the output folder
@@ -135,9 +139,9 @@ Open `http://localhost:5173`.
 
 ## Notes
 
-- Imported media is referenced in place; originals are never copied or modified
+- Path-imported media is referenced in place; drag-and-drop copies are stored under `media/imports/`
 - Stream-copy export aligns cut points to keyframes, so boundaries may shift slightly; use re-encode mode for frame-accurate cuts
-- Runtime cache lives in `backend/data/` and is cleaned up when a video is deleted
+- Project data lives in `media/workspace/` and is cleaned up when a video is deleted
 
 ## License
 

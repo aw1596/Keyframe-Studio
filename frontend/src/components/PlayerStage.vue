@@ -17,7 +17,9 @@ const shortName = (index) => `#${String(index).padStart(3, '0')}`
         :src="app.fileUrl"
         controls
         preload="metadata"
-        @timeupdate="app.currentTime = $event.target.currentTime"
+        @timeupdate="app.onTimeUpdate($event.target.currentTime)"
+        @play="app.onPlay()"
+        @pause="app.onPause()"
       ></video>
       <div v-else class="player-empty">
         <b>{{ app.videos.length ? '选择一个素材开始分镜' : '导入视频后开始自动分镜' }}</b>
@@ -43,12 +45,41 @@ const shortName = (index) => `#${String(index).padStart(3, '0')}`
     </div>
 
     <div v-if="app.segments.length" class="timeline-box">
+      <!-- 预览控制：选中的片段自动循环，逐帧 / 快捷键辅助精确定位 -->
+      <div class="play-bar">
+        <button @click="app.togglePlay()">{{ app.playing ? '暂停' : '播放' }}</button>
+        <button title="后退一帧（,）" @click="app.stepFrame(-1)">−1 帧</button>
+        <button title="前进一帧（.）" @click="app.stepFrame(1)">+1 帧</button>
+        <span v-if="app.previewSeg" class="loop-tag" title="正在循环该片段，点 × 取消">
+          循环 {{ shortName(app.previewSeg.index) }}
+          <button class="x" @click="app.previewSegId = ''">×</button>
+        </span>
+        <span class="spacer"></span>
+        <span class="keys">空格 播放 · J 后退 · K 暂停 · L 播放 · 按住 ← 2 倍速 · , / . 逐帧 · Ctrl+滚轮缩放</span>
+      </div>
+
+      <!-- 切点编辑工具条：所有操作先落本地草稿，应用后才重建关键帧 -->
+      <div v-if="app.editMode" class="edit-bar">
+        <span class="edit-hint">拖动切点调整边界 · 双击时间轴新增 · 双击切点合并</span>
+        <span class="spacer"></span>
+        <button :disabled="!app.editHistory.length || app.processing" @click="app.undoEdit()">撤销</button>
+        <button :disabled="!app.editRedo.length || app.processing" @click="app.redoEdit()">重做</button>
+        <button :disabled="!app.dirty || app.processing" @click="app.exitSegEdit()">放弃</button>
+        <button class="primary" :disabled="!app.dirty || app.processing" @click="app.applySegEdits()">应用修改</button>
+      </div>
       <TimelineBar
         :segments="app.segments"
         :duration="(app.video && app.video.duration) || 0"
         :current-time="app.currentTime"
         :active-id="app.activeId"
+        :editable="app.canEditSegments"
+        :min-duration="app.minSeg"
+        :waveform="app.waveform"
         @seek="app.seek"
+        @split="app.splitAt"
+        @update-boundary="app.moveBoundary"
+        @remove-boundary="app.mergeBoundary"
+        @boundary-drag-start="app.beginBoundaryDrag"
       />
     </div>
 
@@ -76,6 +107,62 @@ const shortName = (index) => `#${String(index).padStart(3, '0')}`
 .timeline-box {
   flex-shrink: 0;
   padding: 0 18px 8px;
+}
+
+.edit-bar,
+.play-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+
+.edit-hint,
+.keys {
+  font-size: 11px;
+  color: var(--sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.edit-bar .spacer,
+.play-bar .spacer {
+  flex: 1;
+}
+
+.edit-bar button,
+.play-bar button {
+  padding: 3px 9px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.loop-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 2px 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: #ffd166;
+  border: 1px solid rgba(255, 209, 102, 0.4);
+  background: rgba(255, 209, 102, 0.08);
+  white-space: nowrap;
+}
+
+.loop-tag .x {
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: #ffd166;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
 }
 
 .job-overlay {

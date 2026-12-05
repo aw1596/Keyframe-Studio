@@ -36,6 +36,7 @@ function jsonBody(method, payload) {
 export const api = {
   listVideos: () => request('/videos'),
   getVideo: (id) => request(`/videos/${id}`),
+  getWaveform: (id) => request(`/videos/${id}/waveform`),
   getJob: (id) => request(`/jobs/${id}`),
   listJobs: (status = '', limit = 0) => {
     const qs = []
@@ -46,7 +47,9 @@ export const api = {
   cancelJob: (id) => request(`/jobs/${id}/cancel`, { method: 'POST' }),
   deleteJob: (id) => request(`/jobs/${id}`, { method: 'DELETE' }),
   analyze: (id, body) => request(`/videos/${id}/analyze`, jsonBody('POST', body)),
+  applySegments: (id, segments) => request(`/videos/${id}/segments`, jsonBody('POST', { segments })),
   exportVideo: (id, body) => request(`/videos/${id}/export`, jsonBody('POST', body)),
+  estimateExport: (id, body) => request(`/videos/${id}/export/estimate`, jsonBody('POST', body)),
   deleteVideo: (id) => request(`/videos/${id}`, { method: 'DELETE' }),
   openFolder: (id) => request(`/videos/${id}/open-folder`, { method: 'POST' }),
   getConfig: () => request('/config'),

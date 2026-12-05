@@ -11,7 +11,7 @@ const STATUS_LABELS = {
   cancelled: '已取消'
 }
 
-const TYPE_LABELS = { analyze: '切分', export: '导出' }
+const TYPE_LABELS = { analyze: '切分', export: '导出', render: '重建关键帧' }
 
 const isRunning = (j) => j.status === 'pending' || j.status === 'running'
 const pct = (j) => Math.round((j.progress || 0) * 100)

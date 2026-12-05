@@ -58,8 +58,14 @@ const thumbOf = (seg) =>
         </div>
       </template>
 
-      <div class="group-title">
-        分段结果 <span class="muted">共 {{ app.segments.length }} 段</span>
+      <div class="group-title seg-title">
+        <span>分段结果 <span class="muted">共 {{ app.segments.length }} 段</span></span>
+        <button
+          v-if="app.video"
+          class="mini-btn"
+          :disabled="app.processing || !app.segments.length"
+          @click="app.editMode ? app.exitSegEdit() : app.startSegEdit()"
+        >{{ app.editMode ? '完成编辑' : '编辑切点' }}</button>
       </div>
       <div v-if="!app.segments.length" class="empty-line">
         还没有分段，点「开始切分」生成；导入后不会自动切分。
@@ -71,8 +77,11 @@ const thumbOf = (seg) =>
           :seg="seg"
           :active="seg.id === app.activeId"
           :thumb="thumbOf(seg)"
+          :editable="app.canEditSegments"
           @seek="app.seekSegment"
           @open-clip="app.openClip"
+          @split="app.splitSegment"
+          @merge="app.mergeSegment"
         />
       </div>
     </template>
@@ -127,5 +136,32 @@ const thumbOf = (seg) =>
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+}
+
+.seg-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mini-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--sub);
+  cursor: pointer;
+}
+
+.mini-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.mini-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 </style>
