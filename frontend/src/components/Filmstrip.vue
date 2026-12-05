@@ -1,5 +1,5 @@
 <script setup>
-import { computed, inject, reactive, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, fmtDuration, fmtTime } from '../api'
 
 const app = inject('app')
@@ -30,9 +30,8 @@ const statusClass = (v) => STATUS_CLASS[v.status] || 'idle'
 
 // ---------------------------------------------------------------- 分镜页画面条
 // 底部显示当前选中视频的连续采样帧（电影胶片式画面带），
-// 已分镜时在画面带上叠加段边界线和段号。
+// 已分镜时按段平铺，段间用白边分隔，点击片段循环播放。
 const isShot = computed(() => app.tab === 'shot')
-const pad = (i) => String(i || 0).padStart(3, '0')
 
 const strip = reactive({ loading: false, frames: [], duration: 0, error: '' })
 let stripSeq = 0
@@ -60,22 +59,159 @@ async function loadStrip(id) {
   }
 }
 
+// ---------------------------------------------------------------- 时间轴滚动与缩放
+// 分镜页胶片条当时间轴用：滚轮左右滚动，Ctrl+滚轮以鼠标位置为锚点缩放。
+// 未切分默认按可视宽 2 倍铺开，切分后每段至少 MIN_SEG_WIDTH，段不再压缩在同一屏。
+const ZOOM_MIN = 0.4
+const ZOOM_MAX = 6
+const MIN_SEG_WIDTH = 140
+
+const binEl = ref(null)
+const bandScroll = ref(null)
+const zoom = ref(1)
+const viewW = ref(0)
+
+const baseWidth = computed(() => {
+  const vw = viewW.value || 800
+  return Math.max(vw * 2, (app.segments.length || 0) * MIN_SEG_WIDTH)
+})
+
+const trackWidth = computed(() => Math.max(160, Math.round(baseWidth.value * zoom.value)))
+const zoomPct = computed(() => Math.round(zoom.value * 100))
+
+let resizeObserver = null
+
+function measureView() {
+  if (!binEl.value) return
+  // bin 左右各有 16px 内边距，画面带可用宽度要扣掉
+  viewW.value = Math.max(0, binEl.value.clientWidth - 32)
+  // 窗口变小时把过高的面板压回可用范围
+  const clamped = clampBinHeight(binHeight.value)
+  if (clamped !== binHeight.value) binHeight.value = clamped
+}
+
+onMounted(() => {
+  measureView()
+  if (typeof ResizeObserver !== 'undefined' && binEl.value) {
+    resizeObserver = new ResizeObserver(measureView)
+    resizeObserver.observe(binEl.value)
+  }
+})
+
+onBeforeUnmount(() => {
+  if (resizeObserver) resizeObserver.disconnect()
+  window.removeEventListener('pointermove', onResizeMove)
+  document.body.style.userSelect = ''
+})
+
+function onWheel(e) {
+  const el = bandScroll.value
+  if (!el) return
+  if (e.ctrlKey) {
+    if (!strip.duration) return
+    // 以鼠标下的时间点为锚点缩放，缩放后该时间点仍停在鼠标位置
+    const rect = el.getBoundingClientRect()
+    const mouseX = e.clientX - rect.left
+    const oldWidth = trackWidth.value
+    const ratio = oldWidth > 0 ? (el.scrollLeft + mouseX) / oldWidth : 0
+    const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12
+    const next = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, zoom.value * factor))
+    if (Math.abs(next - zoom.value) < 0.001) return
+    zoom.value = next
+    nextTick(() => {
+      el.scrollLeft = ratio * trackWidth.value - mouseX
+    })
+    return
+  }
+  // 竖向滚轮转成横向滚动；触控板的横向手势直接使用 deltaX
+  const unit = e.deltaMode === 1 ? 16 : 1
+  const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY
+  el.scrollLeft += delta * unit
+}
+
+// ---------------------------------------------------------------- 面板高度拖拽
+// 胶片条上边缘可上下拖拽调整高度；画面带跟随铺满，结果记入 localStorage。
+const MIN_BIN_HEIGHT = 140
+const DEFAULT_BIN_HEIGHT = 176
+const BIN_HEIGHT_KEY = 'kf.binHeight'
+
+function readBinHeight() {
+  try {
+    const v = Number(localStorage.getItem(BIN_HEIGHT_KEY))
+    if (Number.isFinite(v) && v >= MIN_BIN_HEIGHT) return v
+  } catch (e) { /* localStorage 不可用时用默认值 */ }
+  return DEFAULT_BIN_HEIGHT
+}
+
+const binHeight = ref(readBinHeight())
+
+function maxBinHeight() {
+  // 给上方播放器留出至少 320px，避免面板拉得过高
+  return Math.max(MIN_BIN_HEIGHT, window.innerHeight - 320)
+}
+
+function clampBinHeight(h) {
+  return Math.min(maxBinHeight(), Math.max(MIN_BIN_HEIGHT, h))
+}
+
+// 画面带高度 = 面板高度 - 标题栏 34 - 底部留白 10 - 滚动条 8
+const bandHeight = computed(() => Math.max(60, Math.round(binHeight.value - 52)))
+
+let resizing = false
+let resizeStartY = 0
+let resizeStartH = 0
+
+function onResizeStart(e) {
+  if (e.button !== 0) return
+  resizing = true
+  resizeStartY = e.clientY
+  resizeStartH = binHeight.value
+  e.preventDefault()
+  document.body.style.userSelect = 'none'
+  window.addEventListener('pointermove', onResizeMove)
+  window.addEventListener('pointerup', onResizeEnd, { once: true })
+}
+
+function onResizeMove(e) {
+  if (!resizing) return
+  binHeight.value = clampBinHeight(resizeStartH + (resizeStartY - e.clientY))
+}
+
+function onResizeEnd() {
+  resizing = false
+  document.body.style.userSelect = ''
+  window.removeEventListener('pointermove', onResizeMove)
+  try {
+    localStorage.setItem(BIN_HEIGHT_KEY, String(Math.round(binHeight.value)))
+  } catch (e) { /* 忽略存储失败 */ }
+}
+
+let lastVideoId = ''
+
 watch(
   () => [app.tab, app.currentId],
   ([tab, id]) => {
+    if (id !== lastVideoId) {
+      // 切换素材时回到 100% 并滚回开头
+      lastVideoId = id
+      zoom.value = 1
+      if (bandScroll.value) bandScroll.value.scrollLeft = 0
+    }
     if (tab === 'shot' && id) loadStrip(id)
     else if (tab !== 'shot') stripSeq++
   },
   { immediate: true }
 )
 
-// 段边界标记：每段起点（首段从 0 开始不画线）
-const segMarks = computed(() => {
+// 片段块：按时间比例平铺，点击哪段就循环播放哪段
+const segBlocks = computed(() => {
   const dur = strip.duration
   if (!dur || !app.segments.length) return []
-  return app.segments
-    .filter((s) => s.start > 0.05)
-    .map((s) => ({ id: s.id, index: s.index, pct: Math.min(100, (s.start / dur) * 100) }))
+  return app.segments.map((s) => {
+    const left = Math.max(0, Math.min(100, (s.start / dur) * 100))
+    const right = Math.max(left, Math.min(100, (s.end / dur) * 100))
+    return { id: s.id, index: s.index, seg: s, left, width: right - left }
+  })
 })
 
 const cursorPct = computed(() => {
@@ -85,7 +221,13 @@ const cursorPct = computed(() => {
 </script>
 
 <template>
-  <footer class="bin">
+  <footer class="bin" ref="binEl" :style="{ height: binHeight + 'px' }">
+    <!-- 上边缘拖拽条：上下拖动调整胶片条高度 -->
+    <div
+      class="bin-resizer"
+      title="拖拽调整胶片条高度"
+      @pointerdown="onResizeStart"
+    ></div>
     <!-- 分镜页：连续画面条（选中即显示，切分后叠加段边界） -->
     <template v-if="isShot">
       <div class="bin-head">
@@ -93,10 +235,20 @@ const cursorPct = computed(() => {
         <span v-if="app.video">
           {{
             app.segments.length
-              ? `${app.segments.length} 段 · 点击画面定位，段号循环预览`
+              ? `${app.segments.length} 段 · 点击片段循环播放`
               : `未分镜 · 共 ${fmtDuration(app.video.duration)} · 切分后显示分段边界`
           }}
         </span>
+        <span v-if="app.video" class="zoom-hint">
+          滚轮左右滑动 · Ctrl+滚轮缩放 {{ zoomPct }}%
+        </span>
+        <button
+          v-if="app.video"
+          class="band-play"
+          :class="{ on: !app.previewSegId }"
+          title="取消片段循环，连续播放整条时间轴"
+          @click="app.playContinuous()"
+        >连续播放</button>
       </div>
       <div class="bin-body">
         <div v-if="!app.video" class="bin-empty">先在右侧素材库选择视频</div>
@@ -105,35 +257,30 @@ const cursorPct = computed(() => {
           画面条生成失败：{{ strip.error }}
         </div>
         <div v-else-if="!strip.frames.length" class="bin-empty">画面条暂无可用帧</div>
-        <div v-else class="film-band">
-          <img
-            v-for="(f, i) in strip.frames"
-            :key="i"
-            class="band-frame"
-            :src="api.stripUrl(app.video.id, f.name)"
-            :title="`定位到 ${fmtTime(f.t)}`"
-            draggable="false"
-            @click="app.seek(f.t)"
-          />
-          <!-- 播放位置指针 -->
-          <div class="band-cursor" :style="{ left: cursorPct + '%' }"></div>
-          <!-- 段边界线 + 段号（已分镜时） -->
-          <template v-if="segMarks.length">
+        <div v-else ref="bandScroll" class="band-scroll" @wheel.prevent="onWheel">
+          <div class="film-band" :style="{ width: trackWidth + 'px', height: bandHeight + 'px' }">
+            <img
+              v-for="(f, i) in strip.frames"
+              :key="i"
+              class="band-frame"
+              :src="api.stripUrl(app.video.id, f.name)"
+              :title="`定位到 ${fmtTime(f.t)}`"
+              draggable="false"
+              @click="app.seek(f.t)"
+            />
+            <!-- 播放位置指针 -->
+            <div class="band-cursor" :style="{ left: cursorPct + '%' }"></div>
+            <!-- 片段块：左右白边分隔，点击循环播放该段 -->
             <div
-              v-for="m in segMarks"
-              :key="m.id"
-              class="band-segline"
-              :style="{ left: m.pct + '%' }"
-            >
-              <span
-                class="band-segno"
-                title="循环预览该段"
-                @click.stop="
-                  app.seekSegment(app.segments.find((s) => s.id === m.id))
-                "
-              >#{{ pad(m.index) }}</span>
-            </div>
-          </template>
+              v-for="b in segBlocks"
+              :key="b.id"
+              class="band-seg"
+              :class="{ active: b.id === app.previewSegId }"
+              :style="{ left: b.left + '%', width: b.width + '%' }"
+              :title="`第 ${b.index} 段 · 点击循环播放`"
+              @click.stop="app.seekSegment(b.seg)"
+            ></div>
+          </div>
         </div>
       </div>
     </template>
@@ -182,11 +329,76 @@ const cursorPct = computed(() => {
 </template>
 
 <style scoped>
-/* 分镜页：连续画面条 */
+.bin {
+  position: relative;
+}
+
+/* 上边缘拖拽条：悬停显示把手，上下拖动调整面板高度 */
+.bin-resizer {
+  position: absolute;
+  top: -4px;
+  left: 0;
+  right: 0;
+  height: 9px;
+  cursor: ns-resize;
+  z-index: 30;
+}
+
+.bin-resizer::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 3px;
+  width: 56px;
+  height: 3px;
+  margin-left: -28px;
+  border-radius: 2px;
+  background: #333c4e;
+  opacity: 0;
+  transition: opacity 0.15s ease, background 0.15s ease;
+}
+
+.bin:hover .bin-resizer::after {
+  opacity: 1;
+}
+
+.bin-resizer:hover::after {
+  background: var(--accent);
+  opacity: 1;
+}
+
+/* 分镜页：可横向滚动的时间轴画面带 */
+.zoom-hint {
+  margin-left: auto;
+  color: var(--muted);
+}
+
+.band-scroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 2px;
+}
+
+.band-scroll::-webkit-scrollbar {
+  height: 6px;
+}
+
+.band-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.band-scroll::-webkit-scrollbar-thumb {
+  background: #2c3342;
+  border-radius: 3px;
+}
+
+.band-scroll::-webkit-scrollbar-thumb:hover {
+  background: #3a4458;
+}
+
 .film-band {
   position: relative;
   display: flex;
-  width: 100%;
   height: 76px;
   border-radius: 8px;
   overflow: hidden;
@@ -222,35 +434,44 @@ const cursorPct = computed(() => {
   background: #ff5a5a;
   box-shadow: 0 0 6px rgba(255, 90, 90, 0.8);
   pointer-events: none;
+  z-index: 3;
 }
 
-/* 段边界线 */
-.band-segline {
+/* 片段块：左右白边分隔，点击循环播放 */
+.band-seg {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 2px;
-  margin-left: -1px;
-  background: var(--accent);
-  pointer-events: none;
-}
-
-.band-segno {
-  position: absolute;
-  left: 3px;
-  top: 4px;
-  padding: 1px 6px;
-  border-radius: 5px;
-  font-size: 10px;
-  line-height: 15px;
-  background: rgba(79, 140, 255, 0.9);
-  color: #fff;
-  pointer-events: auto;
+  box-sizing: border-box;
+  border-left: 2px solid rgba(255, 255, 255, 0.7);
+  border-right: 2px solid rgba(255, 255, 255, 0.7);
   cursor: pointer;
+  z-index: 2;
 }
 
-.band-segno:hover {
+.band-seg:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.band-seg.active {
+  background: rgba(79, 140, 255, 0.16);
+  border-color: #fff;
+}
+
+/* 连续播放按钮 */
+.band-play {
+  padding: 3px 10px;
+  font-size: 11px;
+  line-height: 16px;
+  border-radius: 6px;
+  background: var(--panel-3);
+}
+
+.band-play.on {
   background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
 }
 
 /* 素材条卡片（其他页沿用） */

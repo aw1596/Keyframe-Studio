@@ -1592,9 +1592,16 @@ def delete_job(job_id: str):
     return {"ok": True}
 
 
+STRIP_FRAME_WIDTH = 384
+
+
 def strip_dir(vid: str) -> Path:
-    """时间轴画面条的采样帧缓存目录。"""
-    return video_dir(vid) / "strip"
+    """时间轴画面条的采样帧缓存目录。
+
+    宽度写进目录名：调整采样分辨率后旧缓存自动失效重建，
+    无需手动清理。
+    """
+    return video_dir(vid) / f"strip_{STRIP_FRAME_WIDTH}"
 
 
 @app.get("/api/videos/{vid}/strip")
@@ -1613,6 +1620,8 @@ def get_strip(vid: str, count: int = 16):
         if sdir.is_dir():
             shutil.rmtree(sdir, ignore_errors=True)
         sdir.mkdir(parents=True, exist_ok=True)
+        # 旧版低分辨率缓存（strip/）不再使用，顺手清掉避免继续占空间
+        shutil.rmtree(video_dir(vid) / "strip", ignore_errors=True)
         # 逐点快速定位抽帧：-ss 放在 -i 之前走关键帧 seek，
         # 4K 长视频也只需毫秒级定位，避免顺序解码整条时间线导致超时
         for i in range(count):
@@ -1622,7 +1631,7 @@ def get_strip(vid: str, count: int = 16):
                 "-ss", f"{t:.3f}",
                 "-i", str(src),
                 "-frames:v", "1",
-                "-vf", "scale=192:-2",
+                "-vf", f"scale={STRIP_FRAME_WIDTH}:-2",
                 "-q:v", "4",
                 str(sdir / f"{i + 1:03d}.jpg"),
             ]

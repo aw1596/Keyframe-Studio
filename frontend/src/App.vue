@@ -721,6 +721,13 @@ app.seekSegment = (seg) => {
   app.seek(seg.start + 0.02)
 }
 
+// 连续播放：取消片段循环，从当前位置继续正常播放
+app.playContinuous = () => {
+  app.previewSegId = ''
+  const el = app.playerEl
+  if (el && el.paused) el.play().catch(() => {})
+}
+
 app.togglePlay = () => {
   const el = app.playerEl
   if (!el) return
