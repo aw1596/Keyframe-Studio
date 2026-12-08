@@ -50,12 +50,18 @@ const shortName = (index) => `#${String(index).padStart(3, '0')}`
         <button @click="app.togglePlay()">{{ app.playing ? '暂停' : '播放' }}</button>
         <button title="后退一帧（,）" @click="app.stepFrame(-1)">−1 帧</button>
         <button title="前进一帧（.）" @click="app.stepFrame(1)">+1 帧</button>
+        <button
+          class="kf-btn"
+          title="把当前帧设为所选片段的关键帧（K）。先用 , / . 逐帧定位到你想要的那一帧"
+          :disabled="app.processing || !(app.previewSeg || app.currentSeg)"
+          @click="app.setKeyframeHere()"
+        >⌖ 设为关键帧</button>
         <span v-if="app.previewSeg" class="loop-tag" title="正在循环该片段，点 × 取消">
           循环 {{ shortName(app.previewSeg.index) }}
           <button class="x" @click="app.previewSegId = ''">×</button>
         </span>
         <span class="spacer"></span>
-        <span class="keys">空格 播放 · J 后退 · K 暂停 · L 播放 · 按住 ← 2 倍速 · , / . 逐帧 · Ctrl+滚轮缩放</span>
+        <span class="keys">空格 播放 · J 后退 · L 播放 · K 设关键帧 · 按住 → 2 倍速 · , / . 逐帧 · Ctrl+滚轮缩放</span>
       </div>
 
       <!-- 切点编辑工具条：所有操作先落本地草稿，应用后才重建关键帧 -->
@@ -142,8 +148,17 @@ const shortName = (index) => `#${String(index).padStart(3, '0')}`
   flex-shrink: 0;
 }
 
+.kf-btn {
+  color: #ffd166;
+  border-color: rgba(255, 209, 102, 0.45) !important;
+  background: rgba(255, 209, 102, 0.08);
+}
+
+.kf-btn:hover:not(:disabled) {
+  background: rgba(255, 209, 102, 0.2);
+}
+
 .loop-tag {
-  display: inline-flex;
   align-items: center;
   gap: 4px;
   padding: 2px 4px 2px 8px;

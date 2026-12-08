@@ -1,5 +1,5 @@
 <script setup>
-import { computed, inject, onUnmounted, reactive, watch } from 'vue'
+import { computed, inject, nextTick, onUnmounted, reactive, watch } from 'vue'
 import { api, fmtTime, fmtFree, fmtSize } from '../../api'
 
 const app = inject('app')
@@ -19,8 +19,146 @@ const RESOLUTIONS = [
 // 关键帧加载失败的片段用占位块，避免破图
 const failed = reactive({})
 const thumbOf = (seg) =>
-  seg.keyframe && app.video ? api.keyframeUrl(app.video.id, seg.keyframe) : ''
+  seg.keyframe && app.video
+    ? api.keyframeUrl(app.video.id, seg.keyframe, seg.kf_time)
+    : ''
 const pad = (i) => String(i).padStart(3, '0')
+
+// ---------------------------------------------------------------- 悬停实时预览
+// 整个面板共用一个隐藏 video 专门做逐帧定位，绝不操作中间的主播放器：
+// 鼠标在片段卡片上移动时把横坐标换算成时间，seek 后把该帧画到卡片 canvas。
+const hover = reactive({ index: 0, x: 0 })
+let hoverVideo = null
+let hoverVideoId = ''
+let canvasEl = null
+let pendingTime = 0
+let lastSeekAt = 0
+let hoverSeg = null
+let hoverWidth = 1
+let trailingTimer = null
+const SEEK_INTERVAL = 80 // 移动节流：避免快速滑动把解码队列打爆
+
+function onHoverMeta() {
+  // 元数据就绪前收到的 seek 目标先缓存，就绪后补上
+  if (hoverVideo && pendingTime) hoverVideo.currentTime = pendingTime
+}
+
+function ensureHoverVideo() {
+  if (hoverVideo) return hoverVideo
+  const v = document.createElement('video')
+  v.muted = true
+  v.playsInline = true
+  v.preload = 'auto'
+  v.style.cssText =
+    'position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0;pointer-events:none'
+  v.addEventListener('seeked', drawHoverFrame)
+  v.addEventListener('loadedmetadata', onHoverMeta)
+  document.body.appendChild(v)
+  hoverVideo = v
+  return v
+}
+
+// 素材切换后隐藏 video 也要跟着换源；等第一次悬停再创建，避免启动就预载大视频
+function syncHoverVideo() {
+  const v = ensureHoverVideo()
+  const id = app.video ? app.video.id : ''
+  if (hoverVideoId === id) return v
+  hoverVideoId = id
+  pendingTime = 0
+  if (!id) {
+    v.removeAttribute('src')
+    v.load()
+    return v
+  }
+  v.src = api.fileUrl(id)
+  v.load()
+  return v
+}
+
+function setCanvas(el) {
+  canvasEl = el
+}
+
+// 把当前隐藏 video 的帧按 cover 模式居中裁剪画到卡片 canvas
+function drawHoverFrame() {
+  const v = hoverVideo
+  const cv = canvasEl
+  if (!v || !cv || !v.videoWidth || !v.videoHeight) return
+  const rect = cv.getBoundingClientRect()
+  if (!rect.width || !rect.height) return
+  const dpr = window.devicePixelRatio || 1
+  const w = Math.max(1, Math.round(rect.width * dpr))
+  const h = Math.max(1, Math.round(rect.height * dpr))
+  if (cv.width !== w) cv.width = w
+  if (cv.height !== h) cv.height = h
+  const ctx = cv.getContext('2d')
+  const scale = Math.max(w / v.videoWidth, h / v.videoHeight)
+  const dw = v.videoWidth * scale
+  const dh = v.videoHeight * scale
+  ctx.drawImage(v, (w - dw) / 2, (h - dh) / 2, dw, dh)
+}
+
+function seekHover(seg, ratio) {
+  const v = hoverVideo
+  if (!v) return
+  const start = Number(seg.start) || 0
+  const end = Number(seg.end) || 0
+  const t = start + Math.max(0, Math.min(1, ratio)) * Math.max(0, end - start)
+  // 正好落在段尾时解出来的可能是下一段首帧，向内收一点
+  const target = Math.min(Math.max(start, t), Math.max(start, end - 0.05))
+  pendingTime = target
+  if (v.readyState >= 1) v.currentTime = target
+}
+
+function onHoverEnter(e, seg) {
+  syncHoverVideo()
+  hover.index = seg.index
+  hoverSeg = seg
+  const rect = e.currentTarget.getBoundingClientRect()
+  hoverWidth = Math.max(1, rect.width)
+  hover.x = Math.max(0, Math.min(rect.width, e.clientX - rect.left))
+  lastSeekAt = performance.now()
+  nextTick(() => {
+    // 先画一帧当前已解码的画面，避免 seek 完成前卡片是黑的
+    drawHoverFrame()
+    seekHover(seg, hover.x / hoverWidth)
+  })
+}
+
+// 节流窗口内被跳过的最后一次移动，补一次 seek，保证画面与白线最终一致
+function scheduleTrailingSeek() {
+  if (trailingTimer) return
+  trailingTimer = setTimeout(() => {
+    trailingTimer = null
+    if (!hoverSeg) return
+    lastSeekAt = performance.now()
+    seekHover(hoverSeg, hover.x / hoverWidth)
+  }, SEEK_INTERVAL)
+}
+
+function onHoverMove(e, seg) {
+  if (hover.index !== seg.index) return
+  const rect = e.currentTarget.getBoundingClientRect()
+  hoverWidth = Math.max(1, rect.width)
+  hover.x = Math.max(0, Math.min(rect.width, e.clientX - rect.left))
+  const now = performance.now()
+  if (now - lastSeekAt < SEEK_INTERVAL) {
+    scheduleTrailingSeek()
+    return
+  }
+  lastSeekAt = now
+  seekHover(seg, hover.x / hoverWidth)
+}
+
+function onHoverLeave() {
+  hover.index = 0
+  hoverSeg = null
+  if (trailingTimer) {
+    clearTimeout(trailingTimer)
+    trailingTimer = null
+  }
+  canvasEl = null
+}
 
 // 画质说明：默认原画质（流复制）完全不掉画质；重编码时才使用 CRF 滑块
 const crfText = computed(() => (app.exportCrf === 0 ? '无损' : `CRF ${app.exportCrf}`))
@@ -112,7 +250,44 @@ watch(
 onUnmounted(() => {
   if (estimateTimer) clearTimeout(estimateTimer)
   estimateSeq++
+  if (trailingTimer) {
+    clearTimeout(trailingTimer)
+    trailingTimer = null
+  }
+  hoverSeg = null
+  // 彻底释放隐藏的逐帧预览 video
+  if (hoverVideo) {
+    hoverVideo.removeEventListener('seeked', drawHoverFrame)
+    hoverVideo.removeEventListener('loadedmetadata', onHoverMeta)
+    hoverVideo.pause()
+    hoverVideo.removeAttribute('src')
+    hoverVideo.load()
+    hoverVideo.remove()
+    hoverVideo = null
+    hoverVideoId = ''
+  }
+  canvasEl = null
+  hover.index = 0
 })
+
+// 切换素材后重置悬停状态，下一次悬停时隐藏 video 自动换成新素材源
+watch(
+  () => app.currentId,
+  () => {
+    hover.index = 0
+    hoverSeg = null
+    if (trailingTimer) {
+      clearTimeout(trailingTimer)
+      trailingTimer = null
+    }
+    hoverVideoId = ''
+    pendingTime = 0
+    if (hoverVideo) {
+      hoverVideo.removeAttribute('src')
+      hoverVideo.load()
+    }
+  }
+)
 </script>
 
 <template>
@@ -220,16 +395,27 @@ onUnmounted(() => {
             @click="app.toggleSegment(seg.index)"
             @dblclick="app.seekSegment(seg)"
           >
-            <div class="sp-thumb">
+            <div
+              class="sp-thumb"
+              @mouseenter="onHoverEnter($event, seg)"
+              @mousemove="onHoverMove($event, seg)"
+              @mouseleave="onHoverLeave"
+            >
               <img
                 v-if="thumbOf(seg) && !failed[seg.index]"
+                v-show="hover.index !== seg.index"
                 :src="thumbOf(seg)"
                 alt=""
                 loading="lazy"
                 draggable="false"
                 @error="failed[seg.index] = true"
               />
-              <div v-else class="sp-empty">无预览</div>
+              <div v-else v-show="hover.index !== seg.index" class="sp-empty">无预览</div>
+              <!-- 悬停时用隐藏 video 逐帧渲染，白线跟随鼠标横向位置 -->
+              <template v-if="hover.index === seg.index">
+                <canvas :ref="setCanvas" class="sp-canvas"></canvas>
+                <div class="sp-line" :style="{ left: hover.x + 'px' }"></div>
+              </template>
               <span class="sp-check">✓</span>
               <span class="sp-num mono">#{{ pad(seg.index) }}</span>
             </div>
@@ -365,6 +551,26 @@ onUnmounted(() => {
   height: 100%;
   display: block;
   object-fit: cover;
+}
+
+/* 悬停逐帧预览层与跟随白线 */
+.sp-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.sp-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: #fff;
+  pointer-events: none;
+  box-shadow: 0 0 4px rgba(255, 255, 255, 0.55);
 }
 
 .sp-empty {

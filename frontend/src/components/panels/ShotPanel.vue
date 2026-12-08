@@ -11,7 +11,9 @@ const expanded = ref(true) // 素材列表折叠开关
 
 // 关键帧尚未生成时给空字符串，交给 SegmentCard 显示占位
 const thumbOf = (seg) =>
-  seg.keyframe && app.video ? api.keyframeUrl(app.video.id, seg.keyframe) : ''
+  seg.keyframe && app.video
+    ? api.keyframeUrl(app.video.id, seg.keyframe, seg.kf_time)
+    : ''
 </script>
 
 <template>

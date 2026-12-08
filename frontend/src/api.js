@@ -48,6 +48,8 @@ export const api = {
   deleteJob: (id) => request(`/jobs/${id}`, { method: 'DELETE' }),
   analyze: (id, body) => request(`/videos/${id}/analyze`, jsonBody('POST', body)),
   applySegments: (id, segments) => request(`/videos/${id}/segments`, jsonBody('POST', { segments })),
+  setKeyframe: (id, index, time) =>
+    request(`/videos/${id}/segments/${index}/keyframe`, jsonBody('POST', { time })),
   exportVideo: (id, body) => request(`/videos/${id}/export`, jsonBody('POST', body)),
   estimateExport: (id, body) => request(`/videos/${id}/export/estimate`, jsonBody('POST', body)),
   deleteVideo: (id) => request(`/videos/${id}`, { method: 'DELETE' }),
@@ -58,7 +60,9 @@ export const api = {
   pickDir: (mode, title, initial) =>
     request('/pick_dir', jsonBody('POST', { mode, title, initial })),
   thumbUrl: (id) => `${BASE}/videos/${id}/thumb`,
-  keyframeUrl: (id, name) => `${BASE}/videos/${id}/keyframes/${encodeURIComponent(name)}`,
+  // version 参数用于手动 K 帧后强制刷新同名的关键帧图片（浏览器会缓存）。
+  keyframeUrl: (id, name, version) =>
+    `${BASE}/videos/${id}/keyframes/${encodeURIComponent(name)}${version != null ? `?v=${version}` : ''}`,
   stripUrl: (id, name) => `${BASE}/videos/${id}/strip/${encodeURIComponent(name)}`,
   getStrip: (id, count = 16) => request(`/videos/${id}/strip?count=${count}`),
   clipUrl: (id, name) => `${BASE}/videos/${id}/clips/${encodeURIComponent(name)}`,

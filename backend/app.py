@@ -391,12 +391,15 @@ def public_video(meta: dict) -> dict:
     }
 
 
-def normalize_segments(items, duration: float) -> list:
+def normalize_segments(items, duration: float, previous: Optional[list] = None) -> list:
     """校验并归一化人工编辑后的分段。
 
     规则：至少一段、首段从 0 开始、末段结束于视频结尾、相邻段首尾相接、
     每段不短于 MIN_SEGMENT_SECONDS。返回带 id / index / duration 的段列表，
     可直接写回 meta.json。任何不合法都返回具体到段落的 400 提示。
+
+    previous 是应用编辑前的旧分段：人工 K 过且仍落在新段范围内的时间点会
+    保留，画面变化曲线也继续挂在首段，避免一次边界微调把手动设置全部冲掉。
     """
     if not items:
         raise HTTPException(400, "至少需要保留一个分段")
@@ -437,16 +440,47 @@ def normalize_segments(items, duration: float) -> list:
                 400, f"第 {i + 1} 段过短，每段至少 {MIN_SEGMENT_SECONDS} 秒"
             )
 
-    return [
-        {
+    # 旧数据里人工 K 过的时间点，新分段应用后只要仍落在某段内就保留
+    manual_times = []
+    for old in previous or []:
+        if old.get("kf_source") != "manual":
+            continue
+        try:
+            manual_times.append(float(old.get("kf_time")))
+        except (TypeError, ValueError):
+            continue
+
+    # 变化曲线按全片时间采样，与分段边界无关：重新切分后继续挂在首段
+    curve = {}
+    if previous and previous[0].get("change_curve"):
+        curve = {
+            "change_curve": previous[0]["change_curve"],
+            "curve_fps": previous[0].get("curve_fps") or 0,
+        }
+
+    normalized = []
+    for i, (start, end) in enumerate(cleaned):
+        # 首段没有前一个切换点，默认打在段中点；其余段打在切点（段起点）
+        kf_time = round(start + (end - start) * 0.5 if i == 0 else start, 3)
+        kf_source = "auto_mid" if i == 0 else "auto_cut"
+        for t in manual_times:
+            if start - 0.001 <= t <= end + 0.001:
+                kf_time = round(t, 3)
+                kf_source = "manual"
+                break
+        seg = {
             "id": f"seg_{i + 1:03d}",
             "index": i + 1,
             "start": round(start, 3),
             "end": round(end, 3),
             "duration": round(end - start, 3),
+            "kf_time": kf_time,
+            "kf_source": kf_source,
         }
-        for i, (start, end) in enumerate(cleaned)
-    ]
+        if i == 0 and curve:
+            seg.update(curve)
+        normalized.append(seg)
+    return normalized
 
 
 # ---------------------------------------------------------------- 流式响应
@@ -539,10 +573,11 @@ def analysis_job(job_id: str, vid: str, params: dict) -> None:
 
             def make_keyframe(seg: dict):
                 nonlocal kf_done
-                check_cancel(job_id)
-                mid = seg["start"] + seg["duration"] * 0.5
+                # 关键帧打在 seg["kf_time"]：自动切分时=该段起点的切换帧，
+                # 人工改过则=用户手动指定的时间点
+                t = float(seg.get("kf_time") or (seg["start"] + seg["duration"] * 0.5))
                 name = f"{seg['index']:03d}.jpg"
-                ok = analyzer.extract_thumb(src, mid, kf_dir / name, width=640)
+                ok = analyzer.extract_thumb(src, t, kf_dir / name, width=640)
                 seg["keyframe"] = name if ok else ""
                 seg["clip"] = ""
                 with kf_lock:
@@ -734,7 +769,11 @@ def estimate_export_bytes(meta: dict, params: dict) -> int:
     total = 0.0
 
     if sel["do_keyframes"]:
+        # 与导出保持一致：勾选了片段时只统计这些段的关键帧
+        chosen = sel["chosen"]
         for f in keyframe_dir(meta["id"]).glob("*.jpg"):
+            if chosen and (not f.stem.isdigit() or int(f.stem) not in chosen):
+                continue
             try:
                 total += f.stat().st_size
             except OSError:
@@ -811,7 +850,14 @@ def export_job(job_id: str, vid: str, params: dict) -> None:
             if dst_kf.exists():
                 shutil.rmtree(dst_kf, ignore_errors=True)
             dst_kf.mkdir(parents=True, exist_ok=True)
+            # 勾选了片段时只导出这些段的关键帧；未勾选（整片导出）才全部复制
+            allowed = (
+                {f"{s['index']:03d}.jpg" for s in segments if s["index"] in chosen}
+                if chosen else None
+            )
             for f in sorted(src_kf.glob("*.jpg")):
+                if allowed is not None and f.name not in allowed:
+                    continue
                 shutil.copy2(f, dst_kf / f.name)
             set_job(job_id, progress=0.10, stage="关键帧已导出")
 
@@ -916,9 +962,9 @@ def render_segments_job(job_id: str, vid: str, segments: list) -> None:
 
             def make_keyframe(seg: dict):
                 nonlocal kf_done
-                mid = seg["start"] + seg["duration"] * 0.5
+                t = float(seg.get("kf_time") or (seg["start"] + seg["duration"] * 0.5))
                 name = f"{seg['index']:03d}.jpg"
-                ok = analyzer.extract_thumb(src, mid, kf_dir / name, width=640)
+                ok = analyzer.extract_thumb(src, t, kf_dir / name, width=640)
                 seg["keyframe"] = name if ok else ""
                 seg["clip"] = ""
                 with kf_lock:
@@ -1541,7 +1587,9 @@ def apply_segments(vid: str, body: SegmentsBody):
     if meta.get("status") == "analyzing" or busy:
         raise HTTPException(409, "该素材有任务正在进行，请稍后再试")
     duration = float(meta.get("duration") or 0)
-    segments = normalize_segments(body.segments, duration)
+    segments = normalize_segments(
+        body.segments, duration, meta.get("segments") or []
+    )
 
     meta["status"] = "analyzing"
     save_meta(vid, meta)
@@ -1550,6 +1598,48 @@ def apply_segments(vid: str, body: SegmentsBody):
     threading.Thread(target=render_segments_job, args=(job_id, vid, segments),
                      daemon=True).start()
     return {"job_id": job_id, "segment_count": len(segments)}
+
+
+class KeyframeBody(BaseModel):
+    """手动 K 帧：把某一段的关键帧时间点改到 time（秒）。"""
+    time: float
+
+
+@app.post("/api/videos/{vid}/segments/{index}/keyframe")
+def set_segment_keyframe(vid: str, index: int, body: KeyframeBody):
+    """手动 K 帧：在指定时间抽一帧作为该段关键帧，写回 kf_time。
+
+    同步重抽单张图（毫秒级），不做成异步任务，前端拿到响应即可刷新缩略图。
+    time 必须落在该段范围内。前端可配合逐帧步进（, / .）精确选帧。
+    """
+    meta = load_meta(vid)
+    segments = meta.get("segments") or []
+    seg = next((s for s in segments if s.get("index") == index), None)
+    if seg is None:
+        raise HTTPException(404, "分段不存在")
+    t = float(body.time)
+    if t < seg["start"] - 0.001 or t > seg["end"] + 0.001:
+        raise HTTPException(400, "关键帧时间点必须落在该段范围内")
+    if t < 0:
+        raise HTTPException(400, "关键帧时间点非法")
+
+    src = source_file(meta)
+    kf_dir = keyframe_dir(vid)
+    kf_dir.mkdir(parents=True, exist_ok=True)
+    name = f"{index:03d}.jpg"
+    ok = analyzer.extract_thumb(src, t, kf_dir / name, width=640)
+    if not ok:
+        raise HTTPException(500, "关键帧抽取失败")
+    seg["keyframe"] = name
+    seg["kf_time"] = round(max(0.0, t), 3)
+    seg["kf_source"] = "manual"
+    # 时间点变了，旧的片段产物不再对应：清掉 clip 指向
+    seg["clip"] = ""
+    meta["export_dir"] = ""
+    meta["export_params"] = None
+    meta["exported_at"] = 0
+    save_meta(vid, meta)
+    return {"segment": seg, "url": f"/api/videos/{vid}/keyframes/{name}"}
 
 
 @app.get("/api/jobs/{job_id}")

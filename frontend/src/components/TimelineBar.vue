@@ -18,6 +18,7 @@ const barEl = ref(null)
 const scrollEl = ref(null)
 const innerEl = ref(null)
 const waveEl = ref(null)
+const curveEl = ref(null)
 const zoom = ref(1)
 const dragging = ref(null) // { index, time }
 const dragTip = ref(null)  // { pct, time }
@@ -28,8 +29,20 @@ const cursorPct = computed(() => {
   return Math.min(100, Math.max(0, (props.currentTime / props.duration) * 100))
 })
 
-// 关键帧取每段中点，与后端提取缩略图的时间点保持一致
+// 画面变化强度曲线：后端分析时把逐帧 sustain 存在第 1 段上（curve_fps 为采样帧率）。
+// 叠在时间轴底部，用户能直观看到「算法认为哪里在变化」，用于判断切点是否合理。
+const curve = computed(() => {
+  const first = props.segments[0]
+  if (!first || !Array.isArray(first.change_curve) || !first.change_curve.length) return null
+  const fps = Number(first.curve_fps) || 0
+  if (fps <= 0) return null
+  return { values: first.change_curve, fps }
+})
+
+// 关键帧时间点：优先用后端下发/人工设置的 kf_time，回退到段中点（兼容旧数据）
 function keyframeTime(seg) {
+  const t = Number(seg.kf_time)
+  if (Number.isFinite(t)) return t
   return seg.start + seg.duration / 2
 }
 
@@ -171,12 +184,49 @@ function drawWave() {
   }
 }
 
-watch([() => props.waveform, zoom], () => nextTick(drawWave))
+// 变化强度曲线绘制：柱状条，越高代表该时刻画面变化越大。
+// 超过阈值的柱子高亮，便于一眼看出高置信切点与可疑点。
+function drawCurve() {
+  const canvas = curveEl.value
+  const inner = innerEl.value
+  if (!canvas || !inner) return
+  const w = Math.max(1, inner.clientWidth)
+  const h = 26
+  const dpr = window.devicePixelRatio || 1
+  canvas.width = Math.round(w * dpr)
+  canvas.height = Math.round(h * dpr)
+  canvas.style.width = w + 'px'
+  canvas.style.height = h + 'px'
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.clearRect(0, 0, w, h)
+  const data = curve.value
+  if (!data) return
+  const n = data.values.length
+  const dur = props.duration || (n / data.fps)
+  // 曲线的 x 轴是「全片时长」，柱子按时间均分
+  const barW = Math.max(1, w / n)
+  for (let i = 0; i < n; i++) {
+    const v = Math.max(0, Math.min(1, data.values[i]))
+    const x = (i / n) * w
+    const barH = Math.max(1, v * (h - 2))
+    // 归一化后 0.35 以上视作明显变化（与实际阈值量级接近）
+    ctx.fillStyle = v >= 0.35 ? 'rgba(255, 209, 102, 0.85)' : 'rgba(110, 150, 240, 0.42)'
+    ctx.fillRect(x, h - barH, Math.max(1, barW - 0.5), barH)
+  }
+}
+
+watch(
+  [() => props.waveform, () => props.segments, zoom],
+  () => nextTick(() => { drawWave(); drawCurve() })
+)
 
 onMounted(() => {
   drawWave()
+  drawCurve()
   if (innerEl.value && window.ResizeObserver) {
-    waveObserver = new ResizeObserver(() => drawWave())
+    waveObserver = new ResizeObserver(() => { drawWave(); drawCurve() })
     waveObserver.observe(innerEl.value)
   }
 })
@@ -197,6 +247,7 @@ onBeforeUnmount(() => {
     <div ref="scrollEl" class="tl-scroll" @wheel.ctrl.prevent="onWheelZoom">
       <div ref="innerEl" class="tl-inner" :style="{ width: (zoom * 100) + '%' }">
         <canvas ref="waveEl" class="waveform"></canvas>
+        <canvas v-if="curve" ref="curveEl" class="change-curve" title="画面变化强度（越高变化越大，黄色为高置信切点）"></canvas>
         <div ref="barEl" class="timeline" :class="{ editing: editable }" @click="onClick" @dblclick="onDblClick">
       <div
         v-for="seg in segments"
@@ -209,15 +260,15 @@ onBeforeUnmount(() => {
         <span class="tl-num mono">{{ seg.index }}</span>
       </div>
 
-      <!-- 关键帧位置刻度：每条对应一段的代表帧（段中点） -->
+      <!-- 关键帧位置刻度：自动切分=段起点切换帧；人工设置=用户指定的帧 -->
       <div class="kf-layer">
         <i
           v-for="seg in segments"
           :key="'kf-' + seg.id"
           class="kf-mark"
-          :class="{ active: seg.id === activeId }"
+          :class="{ active: seg.id === activeId, manual: seg.kf_source === 'manual' }"
           :style="{ left: markerPct(seg) + '%' }"
-          :title="`关键帧 #${seg.index} · ${fmtTime(keyframeTime(seg))}（点击定位并暂停）`"
+          :title="`关键帧 #${seg.index} · ${fmtTime(keyframeTime(seg))}${seg.kf_source === 'manual' ? '（手动）' : ''}（点击定位并暂停）`"
           @click="onMarker(seg, $event)"
         ></i>
       </div>
@@ -283,6 +334,16 @@ onBeforeUnmount(() => {
   display: block;
   width: 100%;
   height: 30px;
+  margin-bottom: 4px;
+  border-radius: 6px;
+  background: rgba(13, 16, 22, 0.6);
+}
+
+/* 画面变化强度曲线：与波形、时间轴共享同一横向坐标系 */
+.change-curve {
+  display: block;
+  width: 100%;
+  height: 26px;
   margin-bottom: 4px;
   border-radius: 6px;
   background: rgba(13, 16, 22, 0.6);
@@ -357,6 +418,12 @@ onBeforeUnmount(() => {
 
 .kf-mark.active {
   background: #cfe0ff;
+}
+
+/* 人工设置的关键帧：用暖色区分，一眼看出哪些是手动 K 的 */
+.kf-mark.manual {
+  background: #ffd166;
+  box-shadow: 0 0 4px rgba(255, 209, 102, 0.9);
 }
 
 .kf-mark:hover {

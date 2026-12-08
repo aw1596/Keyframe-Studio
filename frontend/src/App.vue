@@ -488,6 +488,10 @@ let segDragSnapshot = null
 
 app.minSeg = MIN_SEG
 
+// 草稿段被拆分/合并后，关键帧时间点要跟着段起点走（后端应用时也是这么落位的），
+// 否则标记线会停在旧位置，看着像段边界和关键帧对不上。
+const resetKf = (seg, start) => ({ ...seg, kf_time: start, kf_source: 'auto_cut' })
+
 app.resetSegDraft = () => {
   app.draftSegments = cloneSegs((app.video && app.video.segments) || [])
   app.editHistory = []
@@ -541,7 +545,7 @@ app.moveBoundary = (i, time) => {
   const t = round3(Math.min(hi, Math.max(lo, Number(time) || 0)))
   if (Math.abs(t - a.end) < 0.001) return
   segs.splice(i, 1, { ...a, end: t, duration: round3(t - a.start), keyframe: '', clip: '' })
-  segs.splice(i + 1, 1, { ...b, start: t, duration: round3(b.end - t), keyframe: '', clip: '' })
+  segs.splice(i + 1, 1, resetKf({ ...b, start: t, duration: round3(b.end - t), keyframe: '', clip: '' }, t))
 }
 
 function renumberDraft() {
@@ -558,7 +562,7 @@ app.splitAt = (time) => {
   const seg = segs[i]
   const t = round3(time)
   const left = { ...seg, end: t, duration: round3(t - seg.start), keyframe: '', clip: '' }
-  const right = {
+  const right = resetKf({
     id: `seg_e${Date.now().toString(36)}${i}`,
     index: 0,
     start: t,
@@ -566,7 +570,7 @@ app.splitAt = (time) => {
     duration: round3(seg.end - t),
     keyframe: '',
     clip: ''
-  }
+  }, t)
   segs.splice(i, 1, left, right)
   renumberDraft()
 }
@@ -579,7 +583,7 @@ app.mergeBoundary = (i) => {
   const b = segs[i + 1]
   if (!a || !b) return
   app.pushSegHistory()
-  segs.splice(i, 2, { ...a, end: b.end, duration: round3(b.end - a.start), keyframe: '', clip: '' })
+  segs.splice(i, 2, resetKf({ ...a, end: b.end, duration: round3(b.end - a.start), keyframe: '', clip: '' }, a.start))
   renumberDraft()
 }
 
@@ -604,6 +608,37 @@ app.redoEdit = () => {
   if (!app.editMode || !app.editRedo.length) return
   app.editHistory.push(cloneSegs(app.draftSegments))
   app.draftSegments = app.editRedo.pop()
+}
+
+// 手动 K 帧：把播放头当前时间设为所属段（或当前选中段）的关键帧。
+// 配合 , / . 逐帧步进，可以精确挑出想要的那一帧。
+app.setKeyframeHere = async () => {
+  if (!app.video || app.processing) return
+  const seg = app.previewSeg || app.currentSeg
+  if (!seg) { app.setError('请先把播放头定位到某个片段内'); return }
+  const t = Number(app.currentTime)
+  if (t < seg.start - 0.001 || t > seg.end + 0.001) {
+    app.setError('当前播放头不在所选片段范围内')
+    return
+  }
+  app.setError('')
+  try {
+    const res = await api.setKeyframe(app.video.id, seg.index, t)
+    // 直接更新本地视频对象里的这一段的 kf_time / keyframe，无需整片重载
+    const target = (app.video.segments || []).find((s) => s.index === seg.index)
+    if (target) {
+      target.kf_time = res.segment.kf_time
+      target.kf_source = res.segment.kf_source
+      target.keyframe = res.segment.keyframe
+    }
+    if (app.draftSegments && app.editMode) {
+      const d = app.draftSegments.find((s) => s.index === seg.index)
+      if (d) { d.kf_time = res.segment.kf_time; d.kf_source = res.segment.kf_source }
+    }
+    app.setError(`已将 #${seg.index} 的关键帧设到 ${t.toFixed(3)}s`, 'ok')
+  } catch (e) {
+    app.setError(e.message)
+  }
 }
 
 app.applySegEdits = async () => {
@@ -653,14 +688,11 @@ function onKeydown(e) {
   } else if (key === 'j') {
     e.preventDefault()
     app.nudge(-2)
-  } else if (key === 'k') {
-    e.preventDefault()
-    if (app.playerEl) app.playerEl.pause()
   } else if (key === 'l') {
     e.preventDefault()
     if (app.playerEl) app.playerEl.play().catch(() => {})
-  } else if (key === 'arrowleft') {
-    // 按住 ← 临时 2 倍速播放（预览段存在时循环整段），松开恢复原速度
+  } else if (key === 'arrowright') {
+    // 按住 → 临时 2 倍速播放（预览段存在时循环整段），松开恢复原速度
     e.preventDefault()
     if (!e.repeat && app.playerEl) {
       rateRestore = app.playerEl.playbackRate
@@ -673,6 +705,10 @@ function onKeydown(e) {
   } else if (key === '.') {
     e.preventDefault()
     app.stepFrame(1)
+  } else if (key === 'k') {
+    // K 设关键帧：本工具的核心动作，优先于 J/K/L 里的"暂停"（暂停用空格）
+    e.preventDefault()
+    app.setKeyframeHere()
   } else if (key === 'escape') {
     app.previewSegId = ''
   }
@@ -680,7 +716,7 @@ function onKeydown(e) {
 
 function onKeyup(e) {
   const key = (e.key || '').toLowerCase()
-  if (key === 'arrowleft' && app.playerEl) {
+  if (key === 'arrowright' && app.playerEl) {
     app.playerEl.playbackRate = rateRestore
     return
   }

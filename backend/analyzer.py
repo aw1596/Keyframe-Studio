@@ -388,9 +388,145 @@ def detect_cuts(feats: List[np.ndarray], sample_fps: float, threshold: float,
     return [i for i, _ in merged]
 
 
+def detect_cuts_with_curve(feats: List[np.ndarray], sample_fps: float, threshold: float,
+                           min_duration: float, window: int = VERIFY_WINDOW,
+                           max_shift: int = MAX_SHIFT) -> Tuple[List[int], np.ndarray]:
+    """同 detect_cuts，但额外返回逐帧的「画面变化强度」曲线。
+
+    曲线用于前端把「算法在这里看到了多少变化」画到时间轴上（sustain 值），
+    阈值线与曲线一对比，就能看出切点为什么在这里、哪里疑似漏切。
+    """
+    n = len(feats)
+    if n < 4:
+        return [], np.zeros(n, dtype=np.float32)
+
+    sustain = np.zeros(n, dtype=np.float32)
+    for i in range(1, n):
+        sustain[i] = _window_diff(feats, i, window, max_shift)
+
+    radius = max(6, int(round(3.0 * sample_fps)))
+    candidates: List[Tuple[int, float]] = []
+    for i in range(1, n - 1):
+        v = float(sustain[i])
+        if v < threshold:
+            continue
+        if v < sustain[i - 1] and v < sustain[i + 1]:
+            continue
+        lo, hi = max(1, i - radius), min(n, i + radius + 1)
+        left = sustain[lo:max(lo, i - 1)]
+        right = sustain[min(hi, i + 2):hi]
+        neigh = np.concatenate([left, right])
+        base = float(np.median(neigh)) if neigh.size else 0.0
+        if v < max(threshold, base * 2.0):
+            continue
+        candidates.append((i, v))
+
+    min_gap = max(1, int(math.ceil(min_duration * sample_fps)))
+    merged: List[Tuple[int, float]] = []
+    for i, score in candidates:
+        if merged and (i - merged[-1][0]) < min_gap:
+            if score > merged[-1][1]:
+                merged[-1] = (i, score)
+        else:
+            merged.append((i, score))
+    return [i for i, _ in merged], sustain
+
+
+def refine_cuts(path: Path, rough_cuts_sec: List[float], src_fps: float,
+                window_half: float = 0.5, max_shift: int = 1) -> List[float]:
+    """把秒级粗切点精修到帧级。
+
+    粗切点的分辨率是采样帧（3~4fps -> 0.25~0.33s），关键帧要打在「画面真正
+    发生变化的那一刻」，这个误差不可接受。做法：对每个粗切点，在原视频里
+    截取 [t-0.5s, t+0.5s] 区间、按原帧率抽帧，重新算相邻帧差异，取峰值帧
+    作为精修后的切点时间。
+
+    只用相邻两帧差、不用窗口均值：窗口均值会把切点前后各几帧平均掉，峰值
+    被摊平、定位不准。精修阶段只求「差最大的那一帧」，这正是真正的切换帧。
+
+    抽帧失败或区间太短时原样返回粗切点，不影响主流程。
+    """
+    if not rough_cuts_sec or src_fps <= 0:
+        return list(rough_cuts_sec)
+
+    refine_fps = min(30.0, max(8.0, src_fps))
+    refined: List[float] = []
+    for t in rough_cuts_sec:
+        lo = max(0.0, t - window_half)
+        hi = t + window_half
+        feats: List[np.ndarray] = []
+        try:
+            # 以 lo 为起点抽帧，帧索引 i 对应时间 lo + i/refine_fps
+            for _, frame in iter_frames_range(path, refine_fps, lo, hi):
+                feats.append(content_feature(frame))
+        except Exception:  # noqa: BLE001
+            refined.append(t)
+            continue
+        if len(feats) < 3:
+            refined.append(t)
+            continue
+        # 相邻帧差异曲线，找峰值
+        diffs = [0.0] * len(feats)
+        for i in range(1, len(feats)):
+            diffs[i] = feature_dist(feats[i - 1], feats[i], max_shift)
+        peak = max(range(1, len(diffs)), key=lambda i: diffs[i])
+        # 切换帧是「变化后」的第一帧，即 peak 对应的那帧
+        new_t = lo + peak / refine_fps
+        # 精修结果必须落在视频内，且不能偏出粗切点太远
+        new_t = max(0.0, min(new_t, hi))
+        if abs(new_t - t) > window_half:
+            new_t = t
+        refined.append(round(new_t, 3))
+    return refined
+
+
+def iter_frames_range(path: Path, fps: float, start: float, end: float):
+    """抽取 [start, end) 区间的帧，返回 (帧索引, RGB 数组) 生成器。
+
+    与 iter_frames 相同的解码路径，只是限定起止时间；-ss 放在 -i 之前走
+    关键帧快速定位，精修只需分析 1 秒片段，毫秒级完成。
+    """
+    init = probe(path)
+    w, h = init["width"], init["height"]
+    out_h = int(round(h * FRAME_W / max(w, 1) / 2.0) * 2)
+    out_h = max(2, min(out_h, 240))
+    vf = f"fps={fps},scale={FRAME_W}:{out_h}:flags=bilinear"
+    cmd = [
+        FFMPEG, "-v", "error",
+        "-ss", f"{start:.3f}", "-i", str(path),
+        "-t", f"{max(0.05, end - start):.3f}",
+        "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        bufsize=FRAME_W * out_h * 3 * 4,
+    )
+    size = FRAME_W * out_h * 3
+    idx = 0
+    try:
+        while True:
+            buf = proc.stdout.read(size)
+            if not buf or len(buf) < size:
+                break
+            frame = np.frombuffer(buf, dtype=np.uint8).reshape(out_h, FRAME_W, 3)
+            yield idx, frame
+            idx += 1
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
 def analyze(path: Path, params: dict,
             on_progress: Optional[Callable[[float, str], None]] = None) -> dict:
-    """完整分析流程：解析参数 -> 抽帧提特征 -> 判定切点 -> 生成段落。
+    """完整分析流程：解析参数 -> 抽帧提特征 -> 判定切点 -> 精修切点 -> 生成段落。
 
     params 的两种写法：
       - 只给 preset / sensitivity，其余由预设解析；
@@ -410,22 +546,27 @@ def analyze(path: Path, params: dict,
     feats, info = extract_features(path, sample_fps, on_progress)
     if on_progress:
         on_progress(0.86, "识别段落边界")
-    cuts = detect_cuts(
+    cuts, sustain = detect_cuts_with_curve(
         feats, sample_fps, resolved["threshold"], min_duration,
         window=resolved["window"], max_shift=resolved["max_shift"],
     )
+
+    # 粗切点 -> 秒；再在原视频里做帧级精修
+    rough_sec = [i / sample_fps for i in cuts]
+    if on_progress:
+        on_progress(0.88, "精修切点")
+    cut_times = refine_cuts(path, rough_sec, info["fps"])
+
     if on_progress:
         on_progress(0.9, "整理段落")
 
-    total_frames = len(feats)
-    bounds = [0] + cuts + [total_frames]
+    # 用精修后的时间构建分段边界：首尾为 0 / 时长，中间为精修切点
+    duration = info["duration"]
+    bounds = [0.0] + [t for t in cut_times] + [duration]
     segments = []
     for k in range(len(bounds) - 1):
-        start = bounds[k] / sample_fps
-        end = bounds[k + 1] / sample_fps
-        if k == len(bounds) - 2:
-            end = min(end, info["duration"])
-        end = min(end, info["duration"])
+        start = bounds[k]
+        end = min(bounds[k + 1], duration)
         if end - start < 0.15:
             continue
         segments.append({
@@ -434,6 +575,13 @@ def analyze(path: Path, params: dict,
             "start": round(start, 3),
             "end": round(end, 3),
             "duration": round(end - start, 3),
+            # 关键帧时间点：默认打在「切开的那个瞬间」= 本段起始帧。
+            # 首段从 0 开始没有前一个切换，退回段中点。
+            "kf_time": round(start if k > 0 else (start + (end - start) * 0.5), 3),
+            "kf_source": "auto_cut" if k > 0 else "auto_mid",
+            # 该段的画面变化强度（用于前端画变化曲线，按采样帧回放）
+            "change_curve": [round(float(v), 4) for v in sustain] if k == 0 else [],
+            "curve_fps": round(sample_fps, 3) if k == 0 else 0,
         })
     if not segments:
         raise AnalyzeError("未能生成有效段落")
