@@ -315,22 +315,24 @@ watch(
       原画质直接复制视频流，导出的片段和合并结果都与原片画质完全一致，不掉画质；
       切点按关键帧对齐，片段边界可能有小幅偏差。
     </p>
-    <template v-if="!app.exportCopy">
-      <div class="slider-row">
-        <input
-          v-model.number="app.exportCrf"
-          type="range"
-          min="0"
-          max="28"
-          step="1"
-        />
-        <b class="mono">{{ crfText }}</b>
-      </div>
-      <p class="hint">
-        重编码会损失一定画质，数值越小越接近原片，0 为无损（体积最大）；
-        所有片段与合并结果使用同一 CRF，画质统一。
-      </p>
-    </template>
+    <div class="slider-row" :class="{ disabled: app.exportCopy }">
+      <input
+        v-model.number="app.exportCrf"
+        type="range"
+        min="0"
+        max="28"
+        step="1"
+        :disabled="app.exportCopy"
+      />
+      <b class="mono">{{ crfText }}</b>
+    </div>
+    <p v-if="app.exportCopy" class="hint">
+      原画质不重编码，CRF 不生效；切换到「重编码」或选择非原始分辨率后可调。
+    </p>
+    <p v-else class="hint">
+      重编码会损失一定画质，数值越小越接近原片，0 为无损（体积最大）；
+      所有片段与合并结果使用同一 CRF，画质统一。
+    </p>
 
     <div class="group-title">分辨率</div>
     <div class="seg">
@@ -512,6 +514,16 @@ watch(
   text-align: right;
   font-size: 12px;
   color: var(--text);
+}
+
+/* 原画质模式下 CRF 滑块常显但不可调，避免用户找不到 */
+.slider-row.disabled input[type="range"] {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.slider-row.disabled b {
+  color: var(--sub);
 }
 
 /* 片段预览卡片：与素材卡片同一风格，缩略图 + 段号 + 时间码 */
